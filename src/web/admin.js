@@ -1,0 +1,700 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { Router } from 'express';
+import { configProblems } from '../config.js';
+import { syncInventoryToShopify } from '../inventory.js';
+import { parseOfferCsv, validateOffer } from '../offers.js';
+import { UpdateError } from '../orders.js';
+import { ACTIVE_SO_STATUSES } from '../repo.js';
+import { badge, html, money, page } from './html.js';
+
+const NAV = [
+  ['/admin', 'Dashboard'],
+  ['/admin/orders', 'Orders'],
+  ['/admin/suppliers', 'Suppliers'],
+  ['/admin/products', 'Products'],
+];
+const ORDER_FILTERS = ['needs_attention', 'received', 'processing', 'partially_fulfilled', 'fulfilled', 'cancelled'];
+const METHODS = { email: 'Email', webhook: 'Webhook (API)', manual: 'Manual (I place it myself)' };
+
+function safeEqual(a, b) {
+  const hash = (value) => createHash('sha256').update(String(value)).digest();
+  return timingSafeEqual(hash(a), hash(b));
+}
+
+const pct = (value) => `${Math.round(value * 100)}%`;
+const shortDate = (value) => (value ? String(value).slice(0, 16) : '');
+
+function back(res, path, { msg, err } = {}) {
+  const params = new URLSearchParams();
+  if (msg) params.set('msg', msg);
+  if (err) params.set('err', err);
+  const query = params.toString();
+  res.redirect(303, query ? `${path}?${query}` : path);
+}
+
+function supplierFields(body) {
+  const name = String(body.name || '').trim();
+  if (!name) throw new Error('Supplier name is required.');
+  const method = String(body.dispatch_method || 'email');
+  if (!METHODS[method]) throw new Error('Unknown dispatch method.');
+  const email = String(body.email || '').trim() || null;
+  const webhookUrl = String(body.webhook_url || '').trim() || null;
+  if (method === 'email' && !email) throw new Error('Email suppliers need an email address.');
+  if (method === 'webhook' && !/^https?:\/\//i.test(webhookUrl || '')) throw new Error('Webhook suppliers need an http(s) webhook URL.');
+  const rating = Number(body.rating || 4);
+  if (!(rating >= 1 && rating <= 5)) throw new Error('Rating must be between 1 and 5.');
+  return { name, email, dispatch_method: method, webhook_url: webhookUrl, rating, notes: String(body.notes || '').trim() || null };
+}
+
+export function adminRouter({ repo, service, shopify, config, logger }) {
+  const router = Router();
+
+  // HTTP basic auth with the credentials from ADMIN_USER / ADMIN_PASSWORD.
+  router.use((req, res, next) => {
+    if (!config.admin.password) return res.status(503).send('Set ADMIN_PASSWORD to enable the dashboard.');
+    const match = /^Basic\s+(.+)$/i.exec(req.get('Authorization') || '');
+    if (match) {
+      const decoded = Buffer.from(match[1], 'base64').toString('utf8');
+      const split = decoded.indexOf(':');
+      if (
+        split > 0 &&
+        safeEqual(decoded.slice(0, split), config.admin.user) &&
+        safeEqual(decoded.slice(split + 1), config.admin.password)
+      ) {
+        return next();
+      }
+    }
+    res.set('WWW-Authenticate', 'Basic realm="Order Router", charset="UTF-8"').status(401).send('Login required');
+  });
+
+  // Browsers resend basic-auth credentials automatically, so refuse form posts that come from other sites.
+  router.use((req, res, next) => {
+    if (req.method !== 'POST') return next();
+    const source = req.get('Origin') || req.get('Referer');
+    let host = null;
+    try {
+      host = source ? new URL(source).host : null;
+    } catch {
+      /* unparseable origin: treat as foreign */
+    }
+    if (source && host !== req.get('Host')) return res.status(403).send('Cross-site request blocked.');
+    next();
+  });
+
+  const render = (req, res, { title, active, body }) => {
+    const flash = req.query.err ? { type: 'error', message: req.query.err } : req.query.msg ? { message: req.query.msg } : null;
+    res.send(page({ title: `${title} · Order Router`, nav: NAV, active, flash, body }));
+  };
+
+  const orderRow = (o) =>
+    html`<tr>
+      <td><a href="/admin/orders/${o.id}">${o.name}</a></td>
+      <td class="muted">${shortDate(o.created_at)}</td>
+      <td>${o.country_code || ''}</td>
+      <td class="num">${money(o.total_price, o.currency)}</td>
+      <td>${badge(o.status)}</td>
+    </tr>`;
+
+  const ordersTable = (orders) =>
+    orders.length
+      ? html`<table>
+          <tr>
+            <th>Order</th>
+            <th>Date (UTC)</th>
+            <th>Country</th>
+            <th class="num">Total</th>
+            <th>Status</th>
+          </tr>
+          ${orders.map(orderRow)}
+        </table>`
+      : html`<p class="muted">No orders.</p>`;
+
+  // ---- dashboard -------------------------------------------------------------
+
+  router.get('/', (req, res) => {
+    const stats = repo.stats({ days: 30 });
+    const problems = configProblems(config);
+    const attention = repo.listOrders({ status: 'needs_attention', limit: 20 });
+    render(req, res, {
+      title: 'Dashboard',
+      active: '/admin',
+      body: html` <h1>Dashboard</h1>
+        ${problems.length
+          ? html`<div class="flash error">
+              <strong>Setup incomplete:</strong>
+              <ul>
+                ${problems.map((p) => html`<li>${p}</li>`)}
+              </ul>
+            </div>`
+          : ''}
+        <div class="grid">
+          <div class="stat">
+            <div class="label">Orders · 30 days</div>
+            <div class="value">${stats.orders}</div>
+          </div>
+          <div class="stat">
+            <div class="label">Revenue · 30 days</div>
+            <div class="value">${money(stats.revenue)}</div>
+          </div>
+          <div class="stat">
+            <div class="label">Supplier cost</div>
+            <div class="value">${money(stats.cost)}</div>
+          </div>
+          <div class="stat">
+            <div class="label">Gross profit</div>
+            <div class="value">${money(stats.profit)}</div>
+          </div>
+          <div class="stat">
+            <div class="label">Needs attention</div>
+            <div class="value">${stats.byStatus.needs_attention || 0}</div>
+          </div>
+          <div class="stat">
+            <div class="label">In progress</div>
+            <div class="value">${(stats.byStatus.processing || 0) + (stats.byStatus.partially_fulfilled || 0)}</div>
+          </div>
+        </div>
+        <p class="muted">
+          Gross profit = order totals (incl. shipping and tax charged) minus what suppliers charge you. Payment fees and ads are not
+          included.
+        </p>
+        <h2>Needs attention</h2>
+        <div class="card">${ordersTable(attention)}</div>
+        <h2>Latest orders</h2>
+        <div class="card">${ordersTable(repo.listOrders({ limit: 15 }))}</div>`,
+    });
+  });
+
+  // ---- orders ----------------------------------------------------------------
+
+  router.get('/orders', (req, res) => {
+    const status = ORDER_FILTERS.includes(req.query.status) ? req.query.status : undefined;
+    render(req, res, {
+      title: 'Orders',
+      active: '/admin/orders',
+      body: html` <h1>Orders</h1>
+        <p>
+          <a href="/admin/orders">All</a> ·
+          ${ORDER_FILTERS.map((s, i) => html`${i ? ' · ' : ''}<a href="/admin/orders?status=${s}">${s.replace(/_/g, ' ')}</a>`)}
+        </p>
+        <div class="card">${ordersTable(repo.listOrders({ status, limit: 500 }))}</div>`,
+    });
+  });
+
+  router.get('/orders/:id', (req, res) => {
+    const order = repo.getOrder(Number(req.params.id));
+    if (!order) return res.status(404).send('Order not found');
+    const items = repo.listOrderItems(order.id);
+    const supplierOrders = repo.listSupplierOrdersForOrder(order.id);
+    const suppliers = repo.listSuppliers();
+    const unassigned = new Set(repo.unassignedItems(order.id).map((i) => i.id));
+    const holder = new Map();
+    for (const so of supplierOrders.filter((s) => ACTIVE_SO_STATUSES.includes(s.status))) {
+      for (const line of repo.listSupplierOrderItems(so.id)) holder.set(line.order_item_id, so);
+    }
+    const cost = supplierOrders
+      .filter((so) => ACTIVE_SO_STATUSES.includes(so.status))
+      .reduce((sum, so) => sum + so.items_cost + so.shipping_cost, 0);
+    const address = order.shipping_address ? JSON.parse(order.shipping_address) : null;
+    const canRoute = order.status !== 'cancelled';
+
+    render(req, res, {
+      title: `Order ${order.name}`,
+      active: '/admin/orders',
+      body: html` <h1>Order ${order.name} ${badge(order.status)}</h1>
+        <div class="grid">
+          <div class="stat">
+            <div class="label">Customer paid</div>
+            <div class="value">${money(order.total_price, order.currency)}</div>
+          </div>
+          <div class="stat">
+            <div class="label">Supplier cost</div>
+            <div class="value">${money(cost)}</div>
+          </div>
+          <div class="stat">
+            <div class="label">Gross profit</div>
+            <div class="value">${money(order.total_price - cost)}</div>
+          </div>
+          <div class="stat">
+            <div class="label">Payment</div>
+            <div class="value" style="font-size:16px">${order.financial_status || 'unknown'}</div>
+          </div>
+        </div>
+        <div class="card">
+          <strong>Ship to:</strong> ${address
+            ? [address.name, address.address1, address.city, address.zip, address.country].filter(Boolean).join(', ')
+            : 'no shipping address'} <br /><span class="muted"
+            >Shopify order ID ${order.shopify_order_id} · ${order.email || 'no email'} · received ${shortDate(order.created_at)} UTC</span
+          >
+        </div>
+
+        <h2>Items</h2>
+        <div class="card">
+          <table>
+            <tr>
+              <th>SKU</th>
+              <th>Product</th>
+              <th class="num">Qty</th>
+              <th class="num">Price</th>
+              <th>Supplier</th>
+            </tr>
+            ${items.map(
+              (i) =>
+                html`<tr>
+                  <td><code>${i.sku || '—'}</code></td>
+                  <td>${i.title}${i.variant_title ? ` – ${i.variant_title}` : ''}</td>
+                  <td class="num">${i.quantity}</td>
+                  <td class="num">${money(i.price)}</td>
+                  <td>${unassigned.has(i.id) ? html`<span class="badge bad">unassigned</span>` : holder.get(i.id)?.supplier_name}</td>
+                </tr>`,
+            )}
+          </table>
+        </div>
+
+        ${canRoute
+          ? html`<div class="card row">
+              ${unassigned.size
+                ? html`<form method="post" action="/admin/orders/${order.id}/route" class="inline">
+                    <button>Route unassigned items automatically</button>
+                  </form>`
+                : ''}
+              <form method="post" action="/admin/orders/${order.id}/reroute" class="inline row">
+                <label
+                  >Send open items to
+                  <select name="supplier_id">
+                    <option value="">next best supplier (automatic)</option>
+                    ${suppliers.map((s) => html`<option value="${s.id}">${s.name}${s.active ? '' : ' (paused)'}</option>`)}
+                  </select></label
+                >
+                <button class="secondary">Reassign</button>
+              </form>
+            </div>`
+          : ''}
+
+        <h2>Purchase orders</h2>
+        <div class="card">
+          ${supplierOrders.length
+            ? html`<table>
+                <tr>
+                  <th>#</th>
+                  <th>Supplier</th>
+                  <th>Status</th>
+                  <th class="num">Cost</th>
+                  <th>Timeline (UTC)</th>
+                  <th>Tracking</th>
+                  <th></th>
+                </tr>
+                ${supplierOrders.map((so) => purchaseOrderRow(so))}
+              </table>`
+            : html`<p class="muted">None yet.</p>`}
+        </div>
+
+        <h2>History</h2>
+        <div class="card">
+          <table>
+            ${repo.listEvents(order.id).map(
+              (e) =>
+                html`<tr>
+                  <td class="muted" style="white-space:nowrap">${shortDate(e.created_at)}</td>
+                  <td>${e.level === 'info' ? '' : badge(e.level === 'error' ? 'error' : 'warning')} ${e.message}</td>
+                </tr>`,
+            )}
+          </table>
+        </div>`,
+    });
+
+    function purchaseOrderRow(so) {
+      const open = ['pending', 'sent', 'accepted'].includes(so.status);
+      const portal = `${config.publicUrl}/supplier/orders/${so.id}?token=${service.portalToken(so.id)}`;
+      return html`<tr>
+        <td>${so.id}</td>
+        <td>${so.supplier_name}<br /><span class="muted">${so.dispatch_method}</span></td>
+        <td>
+          ${badge(so.status)}${so.status_reason ? html`<br /><span class="muted">${so.status_reason}</span>` : ''}
+          ${so.last_error && so.status === 'pending' ? html`<br /><span class="muted">Last error: ${so.last_error}</span>` : ''}
+        </td>
+        <td class="num">${money(so.items_cost + so.shipping_cost)}</td>
+        <td class="muted">
+          ${so.sent_at ? html`sent ${shortDate(so.sent_at)}<br />` : ''}${so.accepted_at
+            ? html`accepted ${shortDate(so.accepted_at)}<br />`
+            : ''}${so.shipped_at ? html`shipped ${shortDate(so.shipped_at)}` : ''}
+        </td>
+        <td>
+          ${so.tracking_number ? html`<code>${so.tracking_number}</code> ${so.tracking_company || ''}` : ''}
+          ${so.status === 'shipped'
+            ? html`<br />${so.fulfillment_synced
+                  ? html`<span class="badge ok">in Shopify</span>`
+                  : html`<span class="badge warn">not in Shopify yet</span>`}`
+            : ''}
+        </td>
+        <td>
+          ${open
+            ? html`<details>
+                <summary>Update</summary>
+                <form method="post" action="/admin/supplier-orders/${so.id}/update" style="margin:8px 0">
+                  <input type="hidden" name="action" value="shipped" />
+                  <label>Tracking number<input name="tracking_number" required /></label>
+                  <label>Carrier<input name="tracking_company" /></label>
+                  <label>Tracking URL<input name="tracking_url" type="url" /></label>
+                  <button>Mark shipped</button>
+                </form>
+                ${so.status !== 'accepted'
+                  ? html`<form method="post" action="/admin/supplier-orders/${so.id}/update" class="inline">
+                      <input type="hidden" name="action" value="accepted" /><button class="secondary">Mark accepted</button>
+                    </form>`
+                  : ''}
+                <form method="post" action="/admin/supplier-orders/${so.id}/update" class="inline">
+                  <input type="hidden" name="action" value="rejected" /><input
+                    type="hidden"
+                    name="reason"
+                    value="marked rejected from dashboard"
+                  />
+                  <button class="danger">Supplier declined</button>
+                </form>
+                <p class="muted">Supplier link: <code>${portal}</code></p>
+              </details>`
+            : ''}
+          ${so.status === 'shipped' && !so.fulfillment_synced
+            ? html`<form method="post" action="/admin/supplier-orders/${so.id}/sync" class="inline">
+                <button class="secondary">Push to Shopify</button>
+              </form>`
+            : ''}
+        </td>
+      </tr>`;
+    }
+  });
+
+  router.post('/orders/:id/route', async (req, res) => {
+    const id = Number(req.params.id);
+    const order = await service.processOrder(id);
+    back(
+      res,
+      `/admin/orders/${id}`,
+      order?.status === 'needs_attention' ? { err: 'Some items still have no supplier. See history below.' } : { msg: 'Order routed.' },
+    );
+  });
+
+  router.post('/orders/:id/reroute', async (req, res) => {
+    const id = Number(req.params.id);
+    const supplierId = req.body.supplier_id ? Number(req.body.supplier_id) : undefined;
+    try {
+      await service.rerouteOrder(id, { supplierId });
+      back(res, `/admin/orders/${id}`, { msg: 'Open items reassigned.' });
+    } catch (err) {
+      back(res, `/admin/orders/${id}`, { err: err.message });
+    }
+  });
+
+  router.post('/supplier-orders/:id/update', async (req, res) => {
+    const so = repo.getSupplierOrder(Number(req.params.id));
+    if (!so) return res.status(404).send('Purchase order not found');
+    const clean = (value) => String(value || '').trim() || undefined;
+    try {
+      await service.supplierUpdate(so, {
+        status: req.body.action,
+        reason: clean(req.body.reason),
+        tracking_number: clean(req.body.tracking_number),
+        tracking_company: clean(req.body.tracking_company),
+        tracking_url: /^https?:\/\//i.test(req.body.tracking_url || '') ? clean(req.body.tracking_url) : undefined,
+      });
+      back(res, `/admin/orders/${so.order_id}`, { msg: 'Purchase order updated.' });
+    } catch (err) {
+      if (!(err instanceof UpdateError)) throw err;
+      back(res, `/admin/orders/${so.order_id}`, { err: err.message });
+    }
+  });
+
+  router.post('/supplier-orders/:id/sync', async (req, res) => {
+    const so = repo.getSupplierOrder(Number(req.params.id));
+    if (!so) return res.status(404).send('Purchase order not found');
+    const updated = await service.syncFulfillment(so.id);
+    back(
+      res,
+      `/admin/orders/${so.order_id}`,
+      updated.fulfillment_synced ? { msg: 'Tracking pushed to Shopify.' } : { err: 'Shopify sync failed; see history.' },
+    );
+  });
+
+  // ---- suppliers -------------------------------------------------------------
+
+  router.get('/suppliers', (req, res) => {
+    const suppliers = repo.listSuppliers();
+    render(req, res, {
+      title: 'Suppliers',
+      active: '/admin/suppliers',
+      body: html` <h1>Suppliers</h1>
+        <div class="card">
+          <table>
+            <tr>
+              <th>Name</th>
+              <th>Sends via</th>
+              <th class="num">Your rating</th>
+              <th class="num">Reliability</th>
+              <th class="num">Shipped</th>
+              <th class="num">Declined / failed</th>
+              <th class="num">Open</th>
+              <th class="num">Products</th>
+            </tr>
+            ${suppliers.map(
+              (s) =>
+                html`<tr>
+                  <td><a href="/admin/suppliers/${s.id}">${s.name}</a> ${s.active ? '' : badge('paused')}</td>
+                  <td>${METHODS[s.dispatch_method]}</td>
+                  <td class="num">${s.rating}</td>
+                  <td class="num">${pct(s.reliability)}</td>
+                  <td class="num">${s.shipped_count}</td>
+                  <td class="num">${s.failed_count}</td>
+                  <td class="num">${s.open_count}</td>
+                  <td class="num">${s.offer_count}</td>
+                </tr>`,
+            )}
+          </table>
+          ${suppliers.length ? '' : html`<p class="muted">Add your 3–4 suppliers below, then their price lists.</p>`}
+        </div>
+        <h2>Add supplier</h2>
+        <div class="card">${supplierForm({ action: '/admin/suppliers', button: 'Add supplier' })}</div>`,
+    });
+  });
+
+  router.post('/suppliers', (req, res) => {
+    try {
+      const supplier = repo.createSupplier(supplierFields(req.body));
+      back(res, `/admin/suppliers/${supplier.id}`, { msg: 'Supplier added. Now add the products they supply.' });
+    } catch (err) {
+      back(res, '/admin/suppliers', { err: err.message });
+    }
+  });
+
+  router.get('/suppliers/:id', (req, res) => {
+    const supplier = repo.listSuppliers().find((s) => s.id === Number(req.params.id));
+    if (!supplier) return res.status(404).send('Supplier not found');
+    const offers = repo.listOffersForSupplier(supplier.id);
+    render(req, res, {
+      title: supplier.name,
+      active: '/admin/suppliers',
+      body: html` <h1>${supplier.name} ${supplier.active ? '' : badge('paused')}</h1>
+        <div class="grid">
+          <div class="stat">
+            <div class="label">Reliability</div>
+            <div class="value">${pct(supplier.reliability)}</div>
+          </div>
+          <div class="stat">
+            <div class="label">Shipped</div>
+            <div class="value">${supplier.shipped_count}</div>
+          </div>
+          <div class="stat">
+            <div class="label">Declined / failed</div>
+            <div class="value">${supplier.failed_count}</div>
+          </div>
+          <div class="stat">
+            <div class="label">Open orders</div>
+            <div class="value">${supplier.open_count}</div>
+          </div>
+        </div>
+
+        <h2>Products this supplier can ship</h2>
+        <div class="card">
+          ${offers.length
+            ? html`<table>
+                <tr>
+                  <th>Store SKU</th>
+                  <th>Their SKU</th>
+                  <th class="num">Cost</th>
+                  <th class="num">Shipping</th>
+                  <th class="num">Days</th>
+                  <th class="num">Stock</th>
+                  <th>Ships to</th>
+                  <th>Updated (UTC)</th>
+                  <th></th>
+                </tr>
+                ${offers.map(
+                  (o) => html`<tr${o.active ? '' : html` class="muted"`}>
+                    <td><code>${o.sku}</code></td><td><code>${o.supplier_sku || ''}</code></td><td class="num">${money(o.cost)}</td>
+                    <td class="num">${money(o.shipping_cost)}</td><td class="num">${o.shipping_days}</td><td class="num">${o.stock ?? '∞'}</td>
+                    <td>${o.ships_to}</td><td class="muted">${shortDate(o.updated_at)}</td>
+                    <td><form method="post" action="/admin/suppliers/${supplier.id}/offers/${o.id}/delete" class="inline"><button class="danger">Remove</button></form></td></tr>`,
+                )}
+              </table>`
+            : html`<p class="muted">No products yet.</p>`}
+        </div>
+        <div class="card">
+          <form method="post" action="/admin/suppliers/${supplier.id}/offers" class="row">
+            <label>Store SKU<input name="sku" required /></label>
+            <label>Their SKU<input name="supplier_sku" /></label>
+            <label>Cost / unit<input name="cost" inputmode="decimal" required size="8" /></label>
+            <label>Shipping / package<input name="shipping_cost" inputmode="decimal" size="8" placeholder="0" /></label>
+            <label>Days to deliver<input name="shipping_days" inputmode="numeric" size="5" placeholder="7" /></label>
+            <label>Stock<input name="stock" inputmode="numeric" size="6" placeholder="unknown" /></label>
+            <label>Ships to<input name="ships_to" placeholder="* or US CA GB" size="12" /></label>
+            <button>Add / update</button>
+          </form>
+        </div>
+        <div class="card">
+          <form method="post" action="/admin/suppliers/${supplier.id}/offers">
+            <label
+              >Bulk import (CSV): sku, supplier_sku, cost, shipping_cost, shipping_days, stock, ships_to
+              <textarea
+                name="csv"
+                placeholder='sku,supplier_sku,cost,shipping_cost,shipping_days,stock,ships_to&#10;MUG-BLK,A-1001,4.20,3.50,8,250,"US CA"'
+              ></textarea>
+            </label>
+            <p><button>Import</button></p>
+          </form>
+        </div>
+
+        <h2>Settings</h2>
+        <div class="card">${supplierForm({ action: `/admin/suppliers/${supplier.id}`, button: 'Save', supplier })}</div>
+
+        <h2>Integration</h2>
+        <div class="card">
+          <p>Suppliers with their own system can use the API with this key:</p>
+          <p><code>${supplier.api_key}</code></p>
+          <form method="post" action="/admin/suppliers/${supplier.id}/rotate-key" class="inline">
+            <button class="secondary">Generate new key</button>
+          </form>
+          <ul class="muted">
+            <li><code>GET ${config.publicUrl}/api/supplier/orders</code> – open purchase orders</li>
+            <li>
+              <code>POST ${config.publicUrl}/api/supplier/orders/{id}/status</code> –
+              <code>{"status":"accepted"|"rejected"|"shipped", "tracking_number", "tracking_company", "tracking_url", "reason"}</code>
+            </li>
+            <li>
+              <code>PUT ${config.publicUrl}/api/supplier/inventory</code> –
+              <code>{"items":[{"sku","stock","cost","shipping_cost","shipping_days"}]}</code>
+            </li>
+            <li>
+              Header: <code>Authorization: Bearer &lt;key&gt;</code>. Webhooks we send carry <code>X-Signature-SHA256</code> = HMAC-SHA256
+              of the body with this key.
+            </li>
+          </ul>
+        </div>`,
+    });
+  });
+
+  router.post('/suppliers/:id', (req, res) => {
+    const id = Number(req.params.id);
+    if (!repo.getSupplier(id)) return res.status(404).send('Supplier not found');
+    try {
+      repo.updateSupplier(id, { ...supplierFields(req.body), active: req.body.active ? 1 : 0 });
+      back(res, `/admin/suppliers/${id}`, { msg: 'Saved.' });
+    } catch (err) {
+      back(res, `/admin/suppliers/${id}`, { err: err.message });
+    }
+  });
+
+  router.post('/suppliers/:id/rotate-key', (req, res) => {
+    const id = Number(req.params.id);
+    if (!repo.getSupplier(id)) return res.status(404).send('Supplier not found');
+    repo.rotateSupplierKey(id);
+    back(res, `/admin/suppliers/${id}`, { msg: 'New API key generated. Send it to the supplier; the old key no longer works.' });
+  });
+
+  router.post('/suppliers/:id/offers', (req, res) => {
+    const id = Number(req.params.id);
+    if (!repo.getSupplier(id)) return res.status(404).send('Supplier not found');
+    try {
+      const offers = req.body.csv !== undefined ? parseOfferCsv(req.body.csv) : [validateOffer(req.body)];
+      repo.transaction(() => offers.forEach((offer) => repo.upsertOffer(id, offer)));
+      back(res, `/admin/suppliers/${id}`, { msg: `Saved ${offers.length} product(s).` });
+    } catch (err) {
+      back(res, `/admin/suppliers/${id}`, { err: err.message });
+    }
+  });
+
+  router.post('/suppliers/:id/offers/:offerId/delete', (req, res) => {
+    repo.deleteOffer(Number(req.params.id), Number(req.params.offerId));
+    back(res, `/admin/suppliers/${req.params.id}`, { msg: 'Product removed.' });
+  });
+
+  // ---- products: compare suppliers per SKU --------------------------------------
+
+  router.get('/products', (req, res) => {
+    const bySku = new Map();
+    for (const offer of repo.listAllOffers()) {
+      if (!bySku.has(offer.sku)) bySku.set(offer.sku, []);
+      bySku.get(offer.sku).push(offer);
+    }
+    const landed = (o) => o.cost + o.shipping_cost;
+    render(req, res, {
+      title: 'Products',
+      active: '/admin/products',
+      body: html` <h1>Products</h1>
+        <p class="muted">
+          Each store SKU and what every supplier charges for it (one unit, delivered). The router also weighs delivery days and reliability,
+          and prefers one package per order.
+        </p>
+        <div class="card row">
+          <form method="post" action="/admin/inventory/sync" class="inline">
+            <button class="secondary">Sync stock to Shopify now</button>
+          </form>
+          <span class="muted"
+            >Shopify stock = total stock across active suppliers. Runs automatically every ${config.jobs.inventorySyncMinutes}
+            minutes.</span
+          >
+        </div>
+        ${[...bySku.entries()].map(([sku, offers]) => {
+          const usable = offers.filter((o) => o.active && o.supplier_active);
+          const cheapest = usable.length ? Math.min(...usable.map(landed)) : null;
+          return html`<div class="card">
+            <strong><code>${sku}</code></strong> ${usable.length ? '' : badge('needs_attention')}
+            <table>
+              <tr>
+                <th>Supplier</th>
+                <th class="num">Cost</th>
+                <th class="num">Shipping</th>
+                <th class="num">Delivered</th>
+                <th class="num">Days</th>
+                <th class="num">Stock</th>
+                <th>Ships to</th>
+              </tr>
+              ${offers.map(
+                (o) => html`<tr${o.active && o.supplier_active ? '' : html` class="muted"`}>
+                  <td><a href="/admin/suppliers/${o.supplier_id}">${o.supplier_name}</a>${o.active && o.supplier_active ? '' : ' (paused)'}</td>
+                  <td class="num">${money(o.cost)}</td><td class="num">${money(o.shipping_cost)}</td>
+                  <td class="num">${landed(o) === cheapest && o.active && o.supplier_active ? html`<strong>${money(landed(o))}</strong>` : money(landed(o))}</td>
+                  <td class="num">${o.shipping_days}</td><td class="num">${o.stock ?? '∞'}</td><td>${o.ships_to}</td></tr>`,
+              )}
+            </table>
+          </div>`;
+        })}
+        ${bySku.size ? '' : html`<div class="card muted">No products yet. Add them on each supplier's page.</div>`}`,
+    });
+  });
+
+  router.post('/inventory/sync', async (req, res) => {
+    try {
+      const result = await syncInventoryToShopify({ repo, shopify, config, logger });
+      if (result.skipped) return back(res, '/admin/products', { err: result.skipped });
+      const missing = result.missing.length ? ` No Shopify variant found for: ${result.missing.join(', ')}.` : '';
+      back(res, '/admin/products', { msg: `Updated ${result.updated} SKU(s) in Shopify.${missing}` });
+    } catch (err) {
+      back(res, '/admin/products', { err: `Sync failed: ${err.message}` });
+    }
+  });
+
+  return router;
+}
+
+function supplierForm({ action, button, supplier = {} }) {
+  return html`<form method="post" action="${action}">
+    <div class="row">
+      <label>Name<input name="name" value="${supplier.name || ''}" required /></label>
+      <label
+        >Send orders by
+        <select name="dispatch_method">
+          ${Object.entries(METHODS).map(
+            ([value, label]) =>
+              html`<option value="${value}" ${supplier.dispatch_method === value ? html` selected` : ''}>${label}</option>`,
+          )}
+        </select></label
+      >
+      <label>Email<input name="email" type="email" value="${supplier.email || ''}" /></label>
+      <label>Webhook URL<input name="webhook_url" type="url" value="${supplier.webhook_url || ''}" size="30" /></label>
+      <label>Your rating (1–5)<input name="rating" type="number" min="1" max="5" step="0.5" value="${supplier.rating ?? 4}" /></label>
+      ${supplier.id
+        ? html`<label>Active<input type="checkbox" name="active" value="1" ${supplier.active ? html` checked` : ''} /></label>`
+        : ''}
+    </div>
+    <label style="margin-top:10px">Notes<input name="notes" value="${supplier.notes || ''}" /></label>
+    <p><button>${button}</button></p>
+  </form>`;
+}

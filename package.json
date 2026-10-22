@@ -1,0 +1,27 @@
+{
+  "name": "shopify-automation",
+  "version": "0.1.0",
+  "description": "Zero-inventory Shopify order routing: send each order to the best of several suppliers, automatically.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.9"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env src/index.js",
+    "dev": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env --watch src/index.js",
+    "test": "node --disable-warning=ExperimentalWarning --test \"test/**/*.test.js\"",
+    "seed": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env scripts/seed.js",
+    "register-webhooks": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env scripts/register-webhooks.js",
+    "simulate-order": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env scripts/simulate-order.js",
+    "format": "prettier --write src scripts test",
+    "lint": "prettier --check src scripts test"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "nodemailer": "^10.2.1"
+  },
+  "devDependencies": {
+    "prettier": "^3.3.3"
+  }
+}

@@ -1,0 +1,442 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { planRouting } from './routing.js';
+import { ACTIVE_SO_STATUSES } from './repo.js';
+import { parseShopifyOrder } from './shopify/webhooks.js';
+
+const OPEN_SO_STATUSES = ['pending', 'sent', 'accepted'];
+const sqlNow = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
+
+/**
+ * The order pipeline:
+ *   Shopify order -> route to best supplier(s) -> send purchase orders ->
+ *   supplier accepts / rejects (-> reroute) -> supplier ships -> tracking pushed to Shopify.
+ */
+export function createOrderService({ repo, shopify, dispatcher, mailer, config, logger }) {
+  const inFlight = new Map();
+
+  function event(orderId, message, { level = 'info', supplierOrderId = null } = {}) {
+    repo.addEvent({ order_id: orderId, supplier_order_id: supplierOrderId, level, message });
+    logger[level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info'](`[order ${orderId}] ${message}`);
+  }
+
+  async function alertAdmin(subject, text) {
+    logger.warn(`ALERT: ${subject}`);
+    if (!mailer || !config.admin.email) return;
+    try {
+      await mailer.sendMail({ from: config.email.from, to: config.admin.email, subject: `[Orders] ${subject}`, text });
+    } catch (err) {
+      logger.error(`Could not email admin alert: ${err.message}`);
+    }
+  }
+
+  function portalToken(supplierOrderId) {
+    return createHmac('sha256', config.appSecret).update(`supplier-order:${supplierOrderId}`).digest('hex').slice(0, 40);
+  }
+
+  function shouldProcess(order) {
+    if (order.status === 'cancelled') return false;
+    return config.orders.processUnpaid || order.financial_status === 'paid';
+  }
+
+  function buildPurchaseOrder(supplierOrder) {
+    const order = repo.getOrder(supplierOrder.order_id);
+    const supplier = repo.getSupplier(supplierOrder.supplier_id);
+    const address = order.shipping_address ? JSON.parse(order.shipping_address) : {};
+    const items = repo.listSupplierOrderItems(supplierOrder.id);
+    return {
+      id: supplierOrder.id,
+      reference: `${order.name}-${supplierOrder.id}`,
+      order_name: order.name,
+      created_at: supplierOrder.created_at,
+      supplier: { id: supplier.id, name: supplier.name },
+      ship_to: {
+        name: address.name || [address.first_name, address.last_name].filter(Boolean).join(' '),
+        company: address.company || null,
+        address1: address.address1 || null,
+        address2: address.address2 || null,
+        city: address.city || null,
+        province: address.province || null,
+        province_code: address.province_code || null,
+        zip: address.zip || null,
+        country: address.country || null,
+        country_code: address.country_code || null,
+        phone: address.phone || null,
+      },
+      items: items.map((i) => ({
+        sku: i.sku,
+        supplier_sku: i.supplier_sku || i.sku,
+        title: i.title,
+        variant_title: i.variant_title,
+        quantity: i.quantity,
+        unit_cost: i.unit_cost,
+      })),
+      items_cost: supplierOrder.items_cost,
+      shipping_cost: supplierOrder.shipping_cost,
+      total_cost: Math.round((supplierOrder.items_cost + supplierOrder.shipping_cost) * 100) / 100,
+      note: order.note,
+      portal_url: `${config.publicUrl}/supplier/orders/${supplierOrder.id}?token=${portalToken(supplierOrder.id)}`,
+      status_api_url: `${config.publicUrl}/api/supplier/orders/${supplierOrder.id}/status`,
+    };
+  }
+
+  // Order status is derived from where its items are.
+  function refreshOrderStatus(orderId) {
+    const order = repo.getOrder(orderId);
+    if (!order || !shouldProcess(order)) return order;
+    const items = repo.listOrderItems(orderId);
+    const unassigned = repo.unassignedItems(orderId);
+    const supplierOrders = repo.listSupplierOrdersForOrder(orderId).filter((so) => ACTIVE_SO_STATUSES.includes(so.status));
+    let status;
+    if (items.length === 0 || unassigned.length > 0) status = 'needs_attention';
+    else if (supplierOrders.every((so) => so.status === 'shipped')) status = 'fulfilled';
+    else if (supplierOrders.some((so) => so.status === 'shipped')) status = 'partially_fulfilled';
+    else status = 'processing';
+    if (status !== order.status) repo.setOrderStatus(orderId, status);
+    return repo.getOrder(orderId);
+  }
+
+  // Callers must hold the order lock (see withOrderLock); the same goes for every helper below.
+  async function routeOrder(orderId, { forceSupplierId } = {}) {
+    const order = repo.getOrder(orderId);
+    if (!order || !shouldProcess(order)) return order;
+
+    const items = repo.unassignedItems(orderId);
+    if (items.length === 0) return refreshOrderStatus(orderId);
+
+    const supplierRows = repo.listSuppliers();
+    const suppliers = new Map(supplierRows.map((s) => [s.id, s]));
+    let offers = repo.listOffersForSkus([...new Set(items.map((i) => i.sku).filter(Boolean))]);
+    let excluded = repo.excludedSuppliersByItem(orderId);
+
+    if (forceSupplierId) {
+      // A manual choice from the dashboard overrides scores, stock, exclusions and missing price lists.
+      const supplier = suppliers.get(forceSupplierId);
+      if (!supplier) throw new Error(`Supplier ${forceSupplierId} not found.`);
+      suppliers.set(forceSupplierId, { ...supplier, active: 1 });
+      offers = items.map((item) => {
+        const offer = offers.find((o) => o.supplier_id === forceSupplierId && o.sku === item.sku);
+        return {
+          supplier_sku: null,
+          cost: 0,
+          shipping_cost: 0,
+          shipping_days: 0,
+          ...offer,
+          supplier_id: forceSupplierId,
+          sku: item.sku,
+          active: 1,
+          stock: null,
+          ships_to: '*',
+        };
+      });
+      excluded = new Map();
+    }
+
+    const plan = planRouting({
+      items,
+      offers,
+      suppliers,
+      countryCode: order.country_code,
+      excluded,
+      weights: config.routing.weights,
+    });
+
+    const created = repo.transaction(() =>
+      plan.groups.map((group) => {
+        for (const line of group.lines) repo.reserveStock(group.supplierId, line.sku, line.quantity);
+        return repo.createSupplierOrder({
+          order_id: orderId,
+          supplier_id: group.supplierId,
+          items_cost: group.itemsCost,
+          shipping_cost: group.shippingCost,
+          items: group.lines.map((line) => ({
+            order_item_id: line.orderItemId,
+            supplier_sku: line.supplierSku,
+            quantity: line.quantity,
+            unit_cost: line.unitCost,
+          })),
+        });
+      }),
+    );
+
+    if (created.length) event(orderId, plan.summary);
+    for (const { item, reason } of plan.unroutable) {
+      event(orderId, `Cannot route ${item.quantity} x ${item.sku || item.title}: ${reason}.`, { level: 'warn' });
+    }
+    if (plan.unroutable.length) {
+      await alertAdmin(
+        `Order ${order.name} needs attention`,
+        `Some items of order ${order.name} could not be sent to any supplier:\n\n${plan.unroutable
+          .map(({ item, reason }) => `- ${item.quantity} x ${item.sku || item.title}: ${reason}`)
+          .join('\n')}\n\nOpen ${config.publicUrl}/admin/orders/${orderId} to assign a supplier.`,
+      );
+    }
+
+    for (const supplierOrder of created) await dispatch(supplierOrder.id);
+    return refreshOrderStatus(orderId);
+  }
+
+  async function dispatch(supplierOrderId) {
+    const supplierOrder = repo.getSupplierOrder(supplierOrderId);
+    if (supplierOrder.status !== 'pending') return supplierOrder;
+    const supplier = repo.getSupplier(supplierOrder.supplier_id);
+    const attempts = supplierOrder.dispatch_attempts + 1;
+    try {
+      await dispatcher.sendPurchaseOrder(supplier, buildPurchaseOrder(supplierOrder));
+      repo.updateSupplierOrder(supplierOrderId, { status: 'sent', sent_at: sqlNow(), dispatch_attempts: attempts, last_error: null });
+      const how = { email: `emailed to ${supplier.email}`, webhook: 'sent to supplier API', manual: 'ready for you to place manually' };
+      event(supplierOrder.order_id, `Purchase order #${supplierOrderId} ${how[supplier.dispatch_method]} (${supplier.name}).`, {
+        supplierOrderId,
+      });
+    } catch (err) {
+      repo.updateSupplierOrder(supplierOrderId, { dispatch_attempts: attempts, last_error: err.message });
+      event(
+        supplierOrder.order_id,
+        `Sending purchase order #${supplierOrderId} to ${supplier.name} failed (attempt ${attempts}): ${err.message}`,
+        {
+          level: 'warn',
+          supplierOrderId,
+        },
+      );
+      if (attempts >= config.jobs.maxDispatchAttempts) {
+        await releaseAndReroute(supplierOrderId, 'failed', `could not be delivered after ${attempts} attempts`);
+      }
+    }
+    return repo.getSupplierOrder(supplierOrderId);
+  }
+
+  // Take the items back from a supplier and give them to the next best one.
+  // Failed suppliers are excluded for those items, so repeated rerouting always terminates.
+  async function releaseAndReroute(supplierOrderId, status, reason, { notifySupplier = false } = {}) {
+    const supplierOrder = repo.getSupplierOrder(supplierOrderId);
+    const supplier = repo.getSupplier(supplierOrder.supplier_id);
+    repo.updateSupplierOrder(supplierOrderId, { status, status_reason: reason });
+    event(supplierOrder.order_id, `Purchase order #${supplierOrderId} (${supplier.name}) ${status}: ${reason}. Rerouting.`, {
+      level: 'warn',
+      supplierOrderId,
+    });
+    if (notifySupplier) await notifyCancellation(supplierOrder, supplier, reason);
+    return routeOrder(supplierOrder.order_id);
+  }
+
+  async function notifyCancellation(supplierOrder, supplier, reason) {
+    try {
+      await dispatcher.sendCancellation(supplier, buildPurchaseOrder(supplierOrder), reason);
+    } catch (err) {
+      event(supplierOrder.order_id, `Could not tell ${supplier.name} to cancel purchase order #${supplierOrder.id}: ${err.message}`, {
+        level: 'error',
+        supplierOrderId: supplierOrder.id,
+      });
+      await alertAdmin(
+        `Tell ${supplier.name} to cancel purchase order #${supplierOrder.id}`,
+        `Automatic cancellation failed (${err.message}). Contact ${supplier.name} so they do not ship it.`,
+      );
+    }
+  }
+
+  // Runs fn after any earlier work on the same order, so a webhook, a supplier update and a
+  // background job never route the same items twice. Not re-entrant: never nest it.
+  async function withOrderLock(orderId, fn) {
+    const previous = inFlight.get(orderId) || Promise.resolve();
+    const run = previous.catch(() => {}).then(fn);
+    inFlight.set(orderId, run);
+    try {
+      return await run;
+    } finally {
+      if (inFlight.get(orderId) === run) inFlight.delete(orderId);
+    }
+  }
+
+  async function syncFulfillment(supplierOrderId) {
+    const supplierOrder = repo.getSupplierOrder(supplierOrderId);
+    if (supplierOrder.status !== 'shipped' || supplierOrder.fulfillment_synced) return supplierOrder;
+    if (!shopify.configured) return supplierOrder;
+    const order = repo.getOrder(supplierOrder.order_id);
+    try {
+      const result = await shopify.createFulfillment({
+        shopifyOrderId: order.shopify_order_id,
+        lines: repo
+          .listSupplierOrderItems(supplierOrderId)
+          .map((i) => ({ shopifyLineItemId: i.shopify_line_item_id, quantity: i.quantity })),
+        tracking: { company: supplierOrder.tracking_company, number: supplierOrder.tracking_number, url: supplierOrder.tracking_url },
+        notifyCustomer: config.shopify.notifyCustomer,
+      });
+      repo.updateSupplierOrder(supplierOrderId, { fulfillment_synced: 1, shopify_fulfillment_id: result.fulfillmentId });
+      event(
+        order.id,
+        result.alreadyFulfilled
+          ? `Items of purchase order #${supplierOrderId} were already fulfilled in Shopify.`
+          : `Shopify fulfillment created with tracking ${supplierOrder.tracking_number || '(none)'}; customer notified: ${config.shopify.notifyCustomer ? 'yes' : 'no'}.`,
+        { supplierOrderId },
+      );
+    } catch (err) {
+      event(order.id, `Pushing tracking for purchase order #${supplierOrderId} to Shopify failed (will retry): ${err.message}`, {
+        level: 'error',
+        supplierOrderId,
+      });
+    }
+    return repo.getSupplierOrder(supplierOrderId);
+  }
+
+  const service = {
+    portalToken,
+
+    verifyPortalToken(supplierOrderId, token) {
+      const expected = Buffer.from(portalToken(supplierOrderId));
+      const given = Buffer.from(String(token || ''));
+      return given.length === expected.length && timingSafeEqual(given, expected);
+    },
+
+    buildPurchaseOrder,
+
+    // Store a Shopify order (idempotent; Shopify may deliver the same order several times).
+    ingestShopifyOrder(payload) {
+      const { order, items } = parseShopifyOrder(payload);
+      const result = repo.upsertOrder(order, items);
+      if (result.created) {
+        event(
+          result.order.id,
+          `Order ${order.name} received from Shopify (${items.length} line item(s), ${order.financial_status || 'unknown'} payment).`,
+        );
+      }
+      return result;
+    },
+
+    processOrder(orderId, options) {
+      return withOrderLock(orderId, () => routeOrder(orderId, options));
+    },
+
+    // Move every open item to another supplier, or to the given one.
+    rerouteOrder(orderId, { supplierId } = {}) {
+      return withOrderLock(orderId, async () => {
+        const open = repo.listSupplierOrdersForOrder(orderId).filter((so) => OPEN_SO_STATUSES.includes(so.status));
+        for (const so of open) {
+          repo.updateSupplierOrder(so.id, { status: 'rerouted', status_reason: 'rerouted from dashboard' });
+          event(orderId, `Purchase order #${so.id} (${so.supplier_name}) withdrawn from dashboard.`, { supplierOrderId: so.id });
+          if (so.status !== 'pending')
+            await notifyCancellation(so, repo.getSupplier(so.supplier_id), 'order reassigned to another supplier');
+        }
+        return routeOrder(orderId, { forceSupplierId: supplierId });
+      });
+    },
+
+    async cancelShopifyOrder(payload) {
+      const existing = repo.getOrderByShopifyId(payload.id);
+      if (!existing) return null;
+      return withOrderLock(existing.id, () => cancelOrder(existing.id, payload.cancel_reason));
+    },
+
+    supplierUpdate(supplierOrder, update) {
+      return withOrderLock(supplierOrder.order_id, () => applySupplierUpdate(supplierOrder, update));
+    },
+
+    syncFulfillment(supplierOrderId) {
+      const so = repo.getSupplierOrder(supplierOrderId);
+      return withOrderLock(so.order_id, () => syncFulfillment(supplierOrderId));
+    },
+
+    refreshOrderStatus,
+
+    // ---- background work (see jobs.js) ---------------------------------------
+
+    async processWaitingOrders() {
+      for (const order of repo.ordersAwaitingRouting(30)) {
+        if (shouldProcess(order)) await service.processOrder(order.id);
+      }
+    },
+
+    async retryDispatches() {
+      for (const so of repo.listSupplierOrdersByStatus('pending')) await withOrderLock(so.order_id, () => dispatch(so.id));
+    },
+
+    async retryFulfillmentSync() {
+      for (const so of repo.unsyncedFulfillments()) await service.syncFulfillment(so.id);
+    },
+
+    async expireUnansweredSupplierOrders() {
+      const hours = config.jobs.supplierAckTimeoutHours;
+      if (!hours) return;
+      for (const so of repo.staleSentSupplierOrders(hours)) {
+        // Orders you place by hand are yours to chase; only automated suppliers time out.
+        if (repo.getSupplier(so.supplier_id).dispatch_method === 'manual') continue;
+        await withOrderLock(so.order_id, async () => {
+          if (repo.getSupplierOrder(so.id).status !== 'sent') return;
+          await releaseAndReroute(so.id, 'expired', `no response within ${hours} hours`, { notifySupplier: true });
+        });
+      }
+    },
+  };
+
+  async function cancelOrder(orderId, cancelReason) {
+    const order = repo.getOrder(orderId);
+    if (order.status === 'cancelled') return order;
+    repo.setOrderStatus(order.id, 'cancelled');
+    event(order.id, `Order cancelled in Shopify${cancelReason ? ` (${cancelReason})` : ''}.`, { level: 'warn' });
+    for (const so of repo.listSupplierOrdersForOrder(order.id)) {
+      if (OPEN_SO_STATUSES.includes(so.status)) {
+        repo.updateSupplierOrder(so.id, { status: 'cancelled', status_reason: 'customer order cancelled' });
+        if (so.status !== 'pending') await notifyCancellation(so, repo.getSupplier(so.supplier_id), 'the customer cancelled the order');
+      } else if (so.status === 'shipped') {
+        event(order.id, `Purchase order #${so.id} was already shipped by ${so.supplier_name}; arrange a return.`, { level: 'warn' });
+      }
+    }
+    return repo.getOrder(order.id);
+  }
+
+  /**
+   * A supplier reports progress on a purchase order.
+   * @param {object} supplierOrder
+   * @param {{status:'accepted'|'rejected'|'shipped', reason?:string, tracking_number?:string, tracking_company?:string, tracking_url?:string}} update
+   */
+  async function applySupplierUpdate(supplierOrder, update) {
+    const { id, order_id: orderId } = supplierOrder;
+    const supplier = repo.getSupplier(supplierOrder.supplier_id);
+    const current = repo.getSupplierOrder(id);
+
+    if (update.status === 'accepted') {
+      if (!['sent', 'pending'].includes(current.status))
+        throw new UpdateError(`Purchase order is ${current.status}; it can no longer be accepted.`);
+      repo.updateSupplierOrder(id, { status: 'accepted', accepted_at: sqlNow() });
+      event(orderId, `${supplier.name} accepted purchase order #${id}.`, { supplierOrderId: id });
+      refreshOrderStatus(orderId);
+      return repo.getSupplierOrder(id);
+    }
+
+    if (update.status === 'rejected') {
+      if (!OPEN_SO_STATUSES.includes(current.status))
+        throw new UpdateError(`Purchase order is ${current.status}; it can no longer be rejected.`);
+      await releaseAndReroute(id, 'rejected', `rejected by ${supplier.name}${update.reason ? ` – ${update.reason}` : ''}`);
+      return repo.getSupplierOrder(id);
+    }
+
+    if (update.status === 'shipped') {
+      if (!OPEN_SO_STATUSES.includes(current.status) && current.status !== 'shipped') {
+        throw new UpdateError(`Purchase order is ${current.status}; do not ship it.`);
+      }
+      repo.updateSupplierOrder(id, {
+        status: 'shipped',
+        shipped_at: current.shipped_at || sqlNow(),
+        tracking_number: update.tracking_number || null,
+        tracking_company: update.tracking_company || null,
+        tracking_url: update.tracking_url || null,
+        // A corrected tracking number after the first sync is recorded but not re-sent to Shopify.
+        fulfillment_synced: current.status === 'shipped' ? current.fulfillment_synced : 0,
+      });
+      event(
+        orderId,
+        `${supplier.name} shipped purchase order #${id}${update.tracking_number ? ` (tracking ${update.tracking_number})` : ''}.`,
+        {
+          supplierOrderId: id,
+        },
+      );
+      await syncFulfillment(id);
+      refreshOrderStatus(orderId);
+      return repo.getSupplierOrder(id);
+    }
+
+    throw new UpdateError('status must be one of accepted, rejected, shipped.');
+  }
+
+  return service;
+}
+
+export class UpdateError extends Error {}
