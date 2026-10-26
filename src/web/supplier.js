@@ -3,6 +3,13 @@ import { UpdateError } from '../orders.js';
 import { badge, html, money, page } from './html.js';
 
 const OPEN_STATUSES = ['pending', 'sent', 'accepted'];
+const CLOSED_MESSAGES = {
+  rejected: 'You declined this order, thanks for letting us know.',
+  cancelled: 'This order was cancelled.',
+  expired: 'We did not hear back in time, so this order went to another supplier.',
+  rerouted: 'This order was moved to another supplier.',
+  failed: 'This order was moved to another supplier.',
+};
 
 function trackingFields(body) {
   const clean = (value) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, 500) : undefined);
@@ -195,7 +202,7 @@ export function supplierPortalRouter({ repo, service }) {
               ? html`<div class="card">
                   Shipped${so.tracking_number ? html` with tracking <code>${so.tracking_number}</code>` : ''}. Thank you!
                 </div>`
-              : html`<div class="card">This order is ${so.status}; please do not ship it.</div>`}
+              : html`<div class="card">${CLOSED_MESSAGES[so.status] || 'This order is closed.'} Please do not ship it.</div>`}
         `,
       }),
     );

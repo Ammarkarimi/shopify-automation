@@ -46,6 +46,93 @@ to Shopify, which emails the customer.
 - **Dashboard** for orders, profit per order, problems needing attention, suppliers and their price
   lists (bulk CSV import), and a per-product supplier comparison.
 
+## See it in action
+
+A walkthrough with four demo suppliers: a cheap but slow factory in China (orders by email), a fast
+US warehouse (orders through its API), an EU warehouse (email), and AliExpress as a backup you
+order from by hand. The customers and addresses are made up.
+
+### 1. Add your suppliers and what they charge
+
+Each supplier is added once, along with how they want to receive orders. The reliability score
+starts from your own rating and then follows what actually happens: orders shipped versus declined,
+failed or ignored.
+
+![Suppliers list](docs/screenshots/01-suppliers.png)
+
+Each supplier has a price list: one row per product with their cost, shipping charge, delivery
+days, stock and the countries they ship to. You can type rows in or paste a spreadsheet as CSV.
+
+![A supplier's price list](docs/screenshots/02-supplier-price-list.png)
+
+The *Products* page compares every supplier side by side for each product (the cheapest delivered
+price is in bold).
+
+![Suppliers compared per product](docs/screenshots/03-compare-suppliers.png)
+
+### 2. A customer pays and the order is routed automatically
+
+Jordan in Portland orders 2 mugs and a phone case. Within a second the router compares the options
+and picks **US Express Fulfillment**. It costs more than the factory in China but delivers in
+3 days instead of 14, and it can ship both items in one package. The purchase order goes straight
+into the supplier's system. The *History* section records why that supplier was chosen.
+
+![An order right after routing](docs/screenshots/04-order-routed.png)
+
+### 3. The supplier gets the order
+
+Sam in Berlin orders a mug and a cap, so the order goes to **EuroDrop**, which ships from inside
+the EU. Email suppliers receive a message like this, with only the details they need (no customer
+email, no prices your customer paid):
+
+![The email a supplier receives](docs/screenshots/05-supplier-email.png)
+
+The link opens a page where the supplier accepts the order, adds the tracking number, or declines.
+They don't need an account.
+
+![The supplier's order page](docs/screenshots/06-supplier-portal.png)
+
+It also works on a phone:
+
+<img src="docs/screenshots/13-supplier-portal-phone.png" alt="Supplier page on a phone" width="300">
+
+### 4. A supplier says no, so the next one gets it
+
+EuroDrop has run out and declines the order with a reason:
+
+![The supplier declines](docs/screenshots/07-supplier-declined.png)
+
+Nobody has to do anything. The order immediately goes to the next best supplier, here AliExpress,
+which you order from by hand. The order page shows what to buy and where to send it.
+
+![The order after it was rerouted](docs/screenshots/08-order-rerouted.png)
+
+### 5. The supplier ships and the customer gets tracking
+
+Back to Jordan's order. US Express Fulfillment ships it and enters the tracking number (suppliers
+with their own system send it through the API instead):
+
+![The supplier adds tracking](docs/screenshots/09-supplier-adds-tracking.png)
+
+The platform creates the fulfillment in Shopify with that tracking number, and Shopify emails
+Jordan the tracking link. The order is now **fulfilled**.
+
+![A fulfilled order](docs/screenshots/10-order-fulfilled.png)
+
+### 6. When no supplier can take an order, you're told
+
+Alex in Bristol orders 3 T-shirts, but every supplier is out of stock. The order is flagged
+**needs attention** and you get an email. You can route it again once stock is back, or send it to
+a supplier of your choice.
+
+![An order that needs attention](docs/screenshots/11-needs-attention.png)
+
+### 7. The dashboard
+
+Revenue, what suppliers charged you, gross profit, and anything waiting on you.
+
+![Dashboard](docs/screenshots/12-dashboard.png)
+
 ## Quick start (local demo, 2 minutes)
 
 Requires Node.js 22.9 or newer.

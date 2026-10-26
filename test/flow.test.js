@@ -142,6 +142,11 @@ describe('order flow', () => {
     // Too late to ship the declined order.
     const late = await supplierPost(cheap, `/orders/${first.id}/status`, { status: 'shipped', tracking_number: 'X' });
     assert.equal(late.status, 409);
+
+    // Their portal link now confirms the decline instead of offering actions.
+    const portal = await (await fetch(`${server.base}/supplier/orders/${first.id}?token=${h.service.portalToken(first.id)}`)).text();
+    assert.match(portal, /You declined this order/);
+    assert.doesNotMatch(portal, /Mark as shipped/);
   });
 
   test('order needs attention when every supplier has declined', async () => {
