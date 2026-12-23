@@ -1,6 +1,7 @@
 import { quoteRequestText } from '../dispatch/index.js';
 import { QuoteError } from '../quotes.js';
 import { badge, html, money } from './html.js';
+import { chatButton, deliveryState, repliesRow } from './whatsapp.js';
 
 const productName = (item) => `${item.title}${item.variant_title ? ` – ${item.variant_title}` : ''}`;
 const days = (n) => (n === null ? '–' : `${n} day${n === 1 ? '' : 's'}`);
@@ -55,7 +56,8 @@ export function answerFromApi(body, request) {
 
 // The fields a quote consists of; the caller wraps them in a form.
 export function quoteFields(request, quote) {
-  return html`<table>
+  return html`${request.items.length > 1 ? html`<p class="muted">Leave the price empty for a product you cannot supply.</p>` : ''}
+    <table>
       <tr>
         <th class="num">Qty</th>
         <th>Product</th>
@@ -74,7 +76,6 @@ export function quoteFields(request, quote) {
                 step="0.01"
                 value="${i.unit_price ?? ''}"
                 aria-label="Price per unit for ${productName(i)}"
-                placeholder="${request.items.length > 1 ? 'empty = not available' : ''}"
                 ${request.items.length === 1 ? html` required` : ''}
               />
             </td>
@@ -107,6 +108,8 @@ export function quoteSection({ order, service, repo, config }) {
   const answered = rows.filter((row) => ['quoted', 'declined'].includes(row.quote.status)).length;
   const canChoose = open && rows.some((row) => row.priced.length > 0);
   const waiting = open && rows.some((row) => service.quotes.isWaiting(row.quote));
+  const chat = repo.listWhatsAppMessages({ orderId: order.id });
+  const chatAbout = (quote) => chat.filter((message) => message.quote_id === quote.id);
 
   if (rows.length === 0) {
     if (!open) return '';
@@ -209,40 +212,41 @@ export function quoteSection({ order, service, repo, config }) {
     const priced = row.priced.length > 0;
     const formId = `choose-${quote.id}`;
     return html`<tr class="${open && row === best ? 'best' : ''}">
-      <td>
-        <strong>${quote.supplier_name}</strong>
-        ${row === best ? html`<br />${badge('best_price')}` : ''}${row === usual ? html`<br />${badge('usual_supplier')}` : ''}${won
-          ? html`<br />${badge('chosen')}`
-          : ''}
-      </td>
-      ${priced
-        ? html`<td>
-              ${items.map((item) => priceLine(row, item, formId))}${quote.note ? html`<span class="muted">“${quote.note}”</span>` : ''}
-            </td>
-            <td class="num">${money(quote.shipping_cost)}</td>
-            <td class="num">
-              <strong>${money(row.total)}</strong>${row.complete
-                ? ''
-                : html`<br /><span class="muted">${row.priced.length} of ${items.length} products</span>`}
-            </td>
-            <td class="num">${days(quote.delivery_days)}</td>`
-        : html`<td colspan="4">${noPrice(quote)}</td>`}
-      <td>
-        ${row.timesBought
-          ? html`${times(row.timesBought)}<br /><span class="muted nowrap">last ${String(row.lastBoughtAt).slice(0, 10)}</span>`
-          : html`<span class="muted">never</span>`}
-      </td>
-      <td>
-        ${open && priced
-          ? html`<form method="post" action="/admin/quotes/${quote.id}/choose" id="${formId}">
-              ${several ? html`<input type="hidden" name="pick" value="1" />` : ''}<button class="${row === best ? '' : 'secondary'}">
-                Choose
-              </button>
-            </form>`
-          : ''}
-        ${open ? contactDetails(row) : ''}
-      </td>
-    </tr>`;
+        <td>
+          <strong>${quote.supplier_name}</strong>
+          ${row === best ? html`<br />${badge('best_price')}` : ''}${row === usual ? html`<br />${badge('usual_supplier')}` : ''}${won
+            ? html`<br />${badge('chosen')}`
+            : ''}
+        </td>
+        ${priced
+          ? html`<td>
+                ${items.map((item) => priceLine(row, item, formId))}${quote.note ? html`<span class="muted">“${quote.note}”</span>` : ''}
+              </td>
+              <td class="num">${money(quote.shipping_cost)}</td>
+              <td class="num">
+                <strong>${money(row.total)}</strong>${row.complete
+                  ? ''
+                  : html`<br /><span class="muted">${row.priced.length} of ${items.length} products</span>`}
+              </td>
+              <td class="num">${days(quote.delivery_days)}</td>`
+          : html`<td colspan="4">${noPrice(quote)}</td>`}
+        <td>
+          ${row.timesBought
+            ? html`${times(row.timesBought)}<br /><span class="muted nowrap">last ${String(row.lastBoughtAt).slice(0, 10)}</span>`
+            : html`<span class="muted">never</span>`}
+        </td>
+        <td>
+          ${open && priced
+            ? html`<form method="post" action="/admin/quotes/${quote.id}/choose" id="${formId}">
+                ${several ? html`<input type="hidden" name="pick" value="1" />` : ''}<button class="${row === best ? '' : 'secondary'}">
+                  Choose
+                </button>
+              </form>`
+            : ''}
+          ${open ? contactDetails(row) : ''}
+        </td>
+      </tr>
+      ${repliesRow(chatAbout(quote), quote.supplier_name, 7)}`;
   }
 
   function priceLine(row, item, formId) {
@@ -272,15 +276,18 @@ export function quoteSection({ order, service, repo, config }) {
     const by = service.quotes.buildRequest(quote).reply_by;
     return html`${badge('waiting')}
       <span class="muted">
-        ${quote.dispatch_method === 'manual' ? 'Send them the text under “Message”, then enter their price.' : 'Asked for a price.'}
-        ${by ? `Answer due ${by.slice(0, 16).replace('T', ' ')} UTC.` : ''}</span
+        ${quote.dispatch_method === 'manual' ? 'Send them the message, then enter their price.' : 'Asked for a price.'}
+        ${deliveryState(chatAbout(quote))} ${by ? `Answer due ${by.slice(0, 16).replace('T', ' ')} UTC.` : ''}</span
       >`;
   }
 
   function contactDetails({ quote }) {
     const request = service.quotes.buildRequest(quote);
-    const canAskAgain = ['requested', 'failed', 'declined'].includes(quote.status) && quote.dispatch_method !== 'manual';
-    return html`<details>
+    const manual = quote.dispatch_method === 'manual';
+    const canAskAgain = ['requested', 'failed', 'declined'].includes(quote.status) && !manual;
+    const message = quoteRequestText(request);
+    return html`${manual && service.quotes.isWaiting(quote) ? html`<p>${chatButton(quote.supplier_phone, message)}</p>` : ''}
+      <details>
         <summary>Enter price</summary>
         <form method="post" action="/admin/quotes/${quote.id}/answer" class="popout">
           ${quoteFields(request, quote)}
@@ -292,8 +299,9 @@ export function quoteSection({ order, service, repo, config }) {
       </details>
       <details>
         <summary>Message</summary>
-        <p class="muted">Copy this into WhatsApp or any other chat:</p>
-        <textarea readonly rows="16" class="message">${quoteRequestText(request)}</textarea>
+        <p class="muted">Copy this into any chat${quote.supplier_phone ? ', or open it in your own WhatsApp:' : ':'}</p>
+        <textarea readonly rows="16" class="message">${message}</textarea>
+        ${chatButton(quote.supplier_phone, message, 'Open in WhatsApp')}
       </details>
       ${canAskAgain
         ? html`<form method="post" action="/admin/quotes/${quote.id}/ask-again"><button class="secondary">Ask again</button></form>`

@@ -385,3 +385,24 @@ test('upgrading an existing database keeps its price lists and orders', () => {
   db.exec("INSERT INTO supplier_products (supplier_id, sku) VALUES (1, 'CAP')");
   assert.throws(() => db.exec("INSERT INTO supplier_products (supplier_id, sku) VALUES (99, 'CAP')"), /FOREIGN KEY/);
 });
+
+test('upgrading to WhatsApp suppliers keeps everything that belongs to them', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec('PRAGMA foreign_keys = ON');
+  db.exec(MIGRATIONS[0]);
+  db.exec(MIGRATIONS[1]);
+  db.exec(`PRAGMA user_version = 2;
+    INSERT INTO suppliers (id, name, email, dispatch_method, api_key, rating, notes) VALUES (7, 'Old', 'a@b.c', 'email', 'k', 4.5, 'n');
+    INSERT INTO supplier_products (supplier_id, sku) VALUES (7, 'MUG');
+    INSERT INTO orders (id, shopify_order_id) VALUES (1, 'x');
+    INSERT INTO quotes (order_id, supplier_id) VALUES (1, 7);
+    INSERT INTO supplier_orders (order_id, supplier_id) VALUES (1, 7);`);
+  migrate(db);
+  for (const table of ['supplier_products', 'quotes', 'supplier_orders']) {
+    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE supplier_id = 7`).get().n, 1, table);
+  }
+  const { id, email, api_key: key, rating, notes, phone } = db.prepare('SELECT * FROM suppliers').get();
+  assert.deepEqual([id, email, key, rating, notes, phone], [7, 'a@b.c', 'k', 4.5, 'n', null]);
+  db.exec("UPDATE suppliers SET dispatch_method = 'whatsapp', phone = '+923001234567'");
+  assert.throws(() => db.exec("INSERT INTO supplier_products (supplier_id, sku) VALUES (99, 'CAP')"), /FOREIGN KEY/);
+});

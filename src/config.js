@@ -1,3 +1,5 @@
+import { createHmac } from 'node:crypto';
+
 // All settings come from environment variables (see .env.example).
 
 function num(value, fallback) {
@@ -53,6 +55,21 @@ export function loadConfig(env = process.env) {
       from: env.EMAIL_FROM || 'orders@example.com',
     },
 
+    // Meta's WhatsApp Cloud API; see "WhatsApp" in the README for where each value comes from.
+    whatsapp: {
+      accessToken: env.WHATSAPP_ACCESS_TOKEN || '',
+      phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID || '',
+      businessAccountId: env.WHATSAPP_BUSINESS_ACCOUNT_ID || '',
+      appId: env.WHATSAPP_APP_ID || '',
+      appSecret: env.WHATSAPP_APP_SECRET || '', // verifies delivery reports and replies
+      apiVersion: env.WHATSAPP_API_VERSION || 'v27.0',
+      // Meta repeats this when it checks our webhook address. Nobody has to choose or copy it.
+      verifyToken: createHmac('sha256', env.APP_SECRET || '')
+        .update('whatsapp-webhook')
+        .digest('hex')
+        .slice(0, 40),
+    },
+
     orders: {
       // Unpaid orders (e.g. cash on delivery) are held until Shopify marks them paid.
       processUnpaid: bool(env.PROCESS_UNPAID_ORDERS, false),
@@ -92,7 +109,18 @@ export function loadConfig(env = process.env) {
   };
 }
 
-export function configProblems(config) {
+// Names of the WhatsApp settings that are still empty.
+export function missingWhatsAppSettings({ whatsapp }) {
+  return [
+    ['WHATSAPP_ACCESS_TOKEN', whatsapp.accessToken],
+    ['WHATSAPP_PHONE_NUMBER_ID', whatsapp.phoneNumberId],
+    ['WHATSAPP_BUSINESS_ACCOUNT_ID', whatsapp.businessAccountId],
+    ['WHATSAPP_APP_ID', whatsapp.appId],
+    ['WHATSAPP_APP_SECRET', whatsapp.appSecret],
+  ].flatMap(([name, value]) => (value ? [] : [name]));
+}
+
+export function configProblems(config, { usesWhatsApp = false } = {}) {
   const problems = [];
   if (!config.appSecret || config.appSecret.length < 16) {
     problems.push('APP_SECRET must be set to a random string of at least 16 characters.');
@@ -105,5 +133,9 @@ export function configProblems(config) {
     problems.push('Shopify API access is not set up (SHOPIFY_SHOP + SHOPIFY_CLIENT_ID/SECRET); tracking numbers will not reach Shopify.');
   }
   if (!config.email.smtpUrl) problems.push('SMTP_URL is not set; email suppliers and admin alerts cannot be emailed.');
+  const missing = missingWhatsAppSettings(config);
+  if (missing.length && (usesWhatsApp || missing.length < 5)) {
+    problems.push(`WhatsApp is not connected; suppliers on WhatsApp cannot be reached. Not set: ${missing.join(', ')}.`);
+  }
   return problems;
 }

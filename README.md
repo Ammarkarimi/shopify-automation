@@ -30,11 +30,14 @@ the customer.
 - **Watches Shopify for paid orders** and finds every supplier who lists the product and ships to
   the customer's country.
 - **Asks all of them for a price at once**, in whatever way suits each supplier:
+  - **WhatsApp**: sent automatically from your business number, with a button to a page where they enter
+    their price. You see whether each message was delivered and read, and anything they write back
+    appears next to the order. See [WhatsApp](#5-whatsapp).
   - **Email**: a message with a private link to a page where they type their price. Suppliers need no
     account or software.
   - **Webhook / API**: a signed JSON POST to the supplier's system, which answers through a REST API.
-  - **Manual**: for suppliers you reach on WhatsApp, WeChat or by phone. The order page has a
-    ready-made message to copy, and a form where you enter the price they give you.
+  - **Manual**: you contact them yourself. The order page has a ready-made message, which opens in your
+    own WhatsApp with one click, and a form where you enter the price they give you.
 - **Puts the prices side by side.** *Best price* is the lowest total including shipping. *Usual
   supplier* is whoever you bought these products from most often. You also see delivery time and what
   you paid each supplier last time.
@@ -62,25 +65,26 @@ A walkthrough with four demo suppliers. All names and addresses are made up.
 
 ### 1. A customer orders, and every supplier is asked for a price
 
-Sarah in Austin buys 2 mugs. All four suppliers who list that mug are asked straight away. Email
-suppliers get this:
+Sarah in Austin buys 2 mugs. All four suppliers who list that mug are asked straight away. Suppliers on
+WhatsApp get this (the text is exactly what is sent; the chat around it is drawn for illustration):
 
-![Price request email](docs/screenshots/01-price-request-email.png)
+<img src="docs/screenshots/01-price-request-whatsapp.png" width="360" alt="Price request on WhatsApp">
+
+Suppliers on email get the same as [an email](docs/screenshots/04-price-request-email.png).
 
 ### 2. Suppliers answer with their price
 
-The link opens a page where they enter their price, shipping and delivery time.
+The button opens a page where they enter their price, shipping and delivery time. No account needed.
 
-![Supplier enters a price](docs/screenshots/02-supplier-enters-price.png)
+<img src="docs/screenshots/02-supplier-enters-price.png" width="360" alt="Supplier enters a price on their phone">
 
 ### 3. Prices come in on the order page
 
 ![Waiting for the remaining prices](docs/screenshots/03-waiting-for-prices.png)
 
-One of the suppliers only uses WhatsApp. For them, you copy the message from the order page, and type
-in the price they reply with. (Or they can open the link in the message and enter it themselves.)
-
-![Message to copy into WhatsApp](docs/screenshots/04-whatsapp-message.png)
+Wang Trading didn't tap the button but simply wrote back. Their answer shows under their name, and you
+get it by email. Click *Enter price* to add it to the comparison. The platform never reads prices out of
+chat messages by itself, because a misread price would cost you money.
 
 ### 4. You compare and choose
 
@@ -96,7 +100,7 @@ On the order page, the best price and your usual supplier are at the top, with e
 
 Only now does a supplier see who the customer is.
 
-![Order email to the chosen supplier](docs/screenshots/08-order-email.png)
+<img src="docs/screenshots/08-order-whatsapp.png" width="360" alt="The order on WhatsApp">
 
 The others see on their page that the order went to someone else.
 
@@ -104,7 +108,7 @@ The others see on their page that the order went to someone else.
 
 ### 6. They ship it, and the customer gets tracking
 
-![Supplier adds tracking](docs/screenshots/10-supplier-adds-tracking.png)
+<img src="docs/screenshots/10-supplier-adds-tracking.png" width="360" alt="Supplier adds tracking on their phone">
 
 The tracking number goes to Shopify, which emails Sarah. The order page keeps the whole story.
 
@@ -201,11 +205,69 @@ TEE-WHT-M,T-778,6.10,3.00,12,,*
 (everywhere) or two-letter country codes. `cost`, `shipping_cost` and `shipping_days` are only used in
 [automatic mode](#automatic-mode).
 
-### 5. Email (recommended)
+### 5. WhatsApp
+
+Messages are sent through Meta's official WhatsApp Business API. (Tools that remote-control a normal
+WhatsApp account break WhatsApp's rules and can get your number banned, so this platform doesn't use them.)
+
+**Before you start, you need**
+
+- **A phone number for your business** that isn't in use in the WhatsApp or WhatsApp Business app. It must
+  be able to receive an SMS or call once. If it is in the app now, delete that WhatsApp account first.
+  A separate number is easiest: this one can't be used in the app any more, and replies to it arrive on
+  your dashboard and by email instead.
+- **A payment method.** Meta charges a small amount per delivered message, depending on the supplier's
+  country: see [WhatsApp pricing](https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing).
+  Replies you receive are free.
+- **Your suppliers' agreement** to get orders on WhatsApp. Asking them once is enough;
+  [Meta requires it](https://developers.facebook.com/documentation/business-messaging/whatsapp/getting-opt-in).
+
+**Set it up**
+
+1. On [developers.facebook.com/apps](https://developers.facebook.com/apps), create an app with the use case
+   *Connect with customers through WhatsApp*, and connect your business portfolio.
+2. On the app's *WhatsApp → API Setup* page, add your phone number and a payment method. Copy the **Phone
+   number ID** and the **WhatsApp Business Account ID** into `.env`.
+   *Just trying it out?* Use the free test number on that page. It only reaches numbers you list there.
+3. On *App settings → Basic*, copy the **App ID** and **App secret** into `.env`.
+4. In [Business settings](https://business.facebook.com/settings) → *Users → System users*, add a system
+   user. Give it full control of the app and of the WhatsApp account, then generate a token with the
+   permissions `whatsapp_business_messaging`, `whatsapp_business_management` and `business_management`.
+   Choose *never* expires, or note the date: messages stop when it expires. Copy it into `.env` as
+   `WHATSAPP_ACCESS_TOKEN`.
+5. Restart the server, and with it running:
+
+   ```bash
+   npm run setup-whatsapp        # in Docker: docker exec order-router npm run setup-whatsapp
+   ```
+
+   This checks everything, sends the three message texts (price request, order, cancellation) to Meta for
+   approval, and subscribes to delivery reports and replies. If your number still has to be registered,
+   it tells you how.
+6. Meta reviews the texts, which can take up to 24 hours. Run the command again until it says **Ready**.
+7. Publish the app in the Meta dashboard (it asks for an icon and a link to your privacy policy).
+
+Then set each supplier to *WhatsApp* and enter their number with its country code, like `+92 300 1234567`.
+
+**Good to know**
+
+- If a message can't be delivered it is sent again a few times. After that the supplier shows as *not
+  reached* on the order page, with the reason.
+- To answer a supplier, open the order, then *Message → Open in WhatsApp*. That uses your own WhatsApp.
+- Voice messages, photos and files show up as "[voice message]", "[photo]" and so on. They can't be opened
+  here, so ask the supplier to write the price or use the button.
+- Changed `PUBLIC_URL`? Run the command again. The buttons contain the address, so Meta reviews them again.
+- The message texts are in `src/whatsapp/templates.js`. After changing one, run the command again.
+
+**Until this is set up**, set suppliers to *Manual* and enter their WhatsApp number. *Send on WhatsApp* on the
+order page then opens your own WhatsApp with the message already written, and you press send.
+
+### 6. Email (recommended)
 
 Set `SMTP_URL` (any provider: Gmail/Google Workspace app password, Postmark, SendGrid, Mailgun,
 Amazon SES…) and `EMAIL_FROM`. This lets you reach suppliers by email, and lets the platform email you
-at `ADMIN_EMAIL` when prices are ready to compare or an order has a problem.
+at `ADMIN_EMAIL` when prices are ready to compare, a supplier writes back on WhatsApp, or an order has a
+problem.
 
 ## How prices are compared
 
@@ -291,14 +353,14 @@ and quantity), `deliver_to`, `currency`, `reply_by` and `quote_api_url`; a purch
 - A background job runs every minute: it picks up orders whose webhook processing was interrupted,
   retries messages that could not be delivered, closes price requests past their deadline, retries
   Shopify fulfillments, expires unanswered purchase orders, and syncs stock.
-- Duplicate Shopify webhook deliveries are ignored; webhooks are verified by HMAC signature.
+- Duplicate webhook deliveries from Shopify and WhatsApp are ignored; both are verified by HMAC signature.
 - The dashboard uses HTTP basic auth (`ADMIN_USER` / `ADMIN_PASSWORD`). Always serve it over HTTPS.
 - Run **one instance** of the server; the database is a local SQLite file.
 
 ## Development
 
 ```bash
-npm test          # unit + end-to-end tests (in-memory database, fake Shopify and suppliers)
+npm test          # unit + end-to-end tests (in-memory database, fake Shopify, WhatsApp and suppliers)
 npm run lint      # formatting check
 npm run format
 npm run dev       # restart on file changes
@@ -310,7 +372,8 @@ src/
   quotes.js           price requests, answers and the comparison
   routing.js          automatic supplier selection (SUPPLIER_SELECTION=auto)
   shopify/            Admin GraphQL client, webhook verification and parsing
-  dispatch/           email / webhook / manual delivery of price requests and orders
+  dispatch/           delivery of price requests and orders by each supplier's method
+  whatsapp/           WhatsApp API client, message texts, delivery reports and replies, setup
   inventory.js        supplier stock → Shopify inventory
   jobs.js             background retries and timeouts
   web/                admin dashboard, supplier portal, supplier API

@@ -10,11 +10,12 @@ export function createMailer(smtpUrl) {
 
 /**
  * Delivers price requests and purchase orders to suppliers by their chosen method:
- *  - email:   a formatted email with a link to the supplier portal
- *  - webhook: a signed JSON POST to the supplier's own system
- *  - manual:  nothing is sent; you contact the supplier yourself from the dashboard
+ *  - whatsapp: an approved WhatsApp message with a button to the supplier portal (see whatsapp/channel.js)
+ *  - email:    a formatted email with a link to the supplier portal
+ *  - webhook:  a signed JSON POST to the supplier's own system
+ *  - manual:   nothing is sent; you contact the supplier yourself from the dashboard
  */
-export function createDispatcher({ mailer, from, fetchImpl = globalThis.fetch }) {
+export function createDispatcher({ mailer, from, whatsapp, fetchImpl = globalThis.fetch }) {
   async function sendEmail(supplier, subject, text, html) {
     if (!mailer) throw new DispatchError('SMTP_URL is not configured, so email suppliers cannot be reached.');
     if (!supplier.email) throw new DispatchError(`Supplier ${supplier.name} has no email address.`);
@@ -49,18 +50,21 @@ export function createDispatcher({ mailer, from, fetchImpl = globalThis.fetch })
   return {
     async sendQuoteRequest(supplier, request) {
       if (supplier.dispatch_method === 'manual') return;
+      if (supplier.dispatch_method === 'whatsapp') return whatsapp.sendQuoteRequest(supplier, request);
       if (supplier.dispatch_method === 'webhook') return postWebhook(supplier, 'quote_request.created', request);
       return sendEmail(supplier, `Price request ${request.reference}`, quoteRequestText(request), quoteRequestHtml(request));
     },
 
     async sendPurchaseOrder(supplier, po) {
       if (supplier.dispatch_method === 'manual') return;
+      if (supplier.dispatch_method === 'whatsapp') return whatsapp.sendPurchaseOrder(supplier, po);
       if (supplier.dispatch_method === 'webhook') return postWebhook(supplier, 'purchase_order.created', po);
       return sendEmail(supplier, `New order ${po.reference} – please ship`, purchaseOrderText(po), purchaseOrderHtml(po));
     },
 
     async sendCancellation(supplier, po, reason) {
       if (supplier.dispatch_method === 'manual') return;
+      if (supplier.dispatch_method === 'whatsapp') return whatsapp.sendCancellation(supplier, po, reason);
       if (supplier.dispatch_method === 'webhook') return postWebhook(supplier, 'purchase_order.cancelled', { ...po, reason });
       const text = `Please CANCEL order ${po.reference} and do not ship it.\n\nReason: ${reason}\n`;
       return sendEmail(

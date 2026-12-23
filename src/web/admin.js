@@ -9,6 +9,8 @@ import { purchaseOrderText } from '../dispatch/index.js';
 import { QuoteError } from '../quotes.js';
 import { badge, html, money, page } from './html.js';
 import { answerFromForm, quoteSection } from './quotes.js';
+import { normalizePhone } from '../whatsapp/phone.js';
+import { chatButton, deliveryState, messageTable, repliesRow } from './whatsapp.js';
 
 const NAV = [
   ['/admin', 'Dashboard'],
@@ -26,7 +28,7 @@ const ORDER_FILTERS = [
   'fulfilled',
   'cancelled',
 ];
-const METHODS = { email: 'Email', webhook: 'Webhook (API)', manual: 'Manual (I place it myself)' };
+const METHODS = { whatsapp: 'WhatsApp', email: 'Email', webhook: 'Webhook (API)', manual: 'Manual (I message them myself)' };
 
 function safeEqual(a, b) {
   const hash = (value) => createHash('sha256').update(String(value)).digest();
@@ -50,12 +52,14 @@ function supplierFields(body) {
   const method = String(body.dispatch_method || 'email');
   if (!METHODS[method]) throw new Error('Unknown dispatch method.');
   const email = String(body.email || '').trim() || null;
+  const phone = normalizePhone(body.phone);
   const webhookUrl = String(body.webhook_url || '').trim() || null;
+  if (method === 'whatsapp' && !phone) throw new Error('WhatsApp suppliers need a WhatsApp number.');
   if (method === 'email' && !email) throw new Error('Email suppliers need an email address.');
   if (method === 'webhook' && !/^https?:\/\//i.test(webhookUrl || '')) throw new Error('Webhook suppliers need an http(s) webhook URL.');
   const rating = Number(body.rating || 4);
   if (!(rating >= 1 && rating <= 5)) throw new Error('Rating must be between 1 and 5.');
-  return { name, email, dispatch_method: method, webhook_url: webhookUrl, rating, notes: String(body.notes || '').trim() || null };
+  return { name, email, phone, dispatch_method: method, webhook_url: webhookUrl, rating, notes: String(body.notes || '').trim() || null };
 }
 
 export function adminRouter({ repo, service, shopify, config, logger }) {
@@ -126,7 +130,9 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
 
   router.get('/', (req, res) => {
     const stats = repo.stats({ days: 30 });
-    const problems = configProblems(config);
+    const usesWhatsApp = repo.listSuppliers().some((s) => s.active && s.dispatch_method === 'whatsapp');
+    const problems = configProblems(config, { usesWhatsApp });
+    const replies = repo.listWhatsAppMessages({ direction: 'in', limit: 10 });
     const attention = repo.listOrders({ status: 'needs_attention', limit: 20 });
     const toChoose = repo.listOrders({ status: 'choose_supplier', limit: 50 });
     render(req, res, {
@@ -187,6 +193,10 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
           : ''}
         <h2>Needs attention</h2>
         <div class="card">${ordersTable(attention)}</div>
+        ${replies.length
+          ? html`<h2>Latest WhatsApp replies</h2>
+              <div class="card">${messageTable(replies, { showSupplier: true })}</div>`
+          : ''}
         <h2>Latest orders</h2>
         <div class="card">${ordersTable(repo.listOrders({ limit: 15 }))}</div>`,
     });
@@ -213,6 +223,7 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
     if (!order) return res.status(404).send('Order not found');
     const items = repo.listOrderItems(order.id);
     const supplierOrders = repo.listSupplierOrdersForOrder(order.id);
+    const chat = repo.listWhatsAppMessages({ orderId: order.id });
     const suppliers = repo.listSuppliers();
     const unassigned = new Set(repo.unassignedItems(order.id).map((i) => i.id));
     const holder = new Map();
@@ -351,65 +362,69 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
     function purchaseOrderRow(so) {
       const open = ['pending', 'sent', 'accepted'].includes(so.status);
       const portal = `${config.publicUrl}/supplier/orders/${so.id}?token=${service.portalToken(so.id)}`;
+      const message = open ? purchaseOrderText(service.buildPurchaseOrder(so)) : '';
+      const messages = chat.filter((m) => m.supplier_order_id === so.id);
       return html`<tr>
-        <td>${so.id}</td>
-        <td>${so.supplier_name}<br /><span class="muted">${so.dispatch_method}</span></td>
-        <td>
-          ${badge(so.status)}${so.status_reason ? html`<br /><span class="muted">${so.status_reason}</span>` : ''}
-          ${so.last_error && so.status === 'pending' ? html`<br /><span class="muted">Last error: ${so.last_error}</span>` : ''}
-        </td>
-        <td class="num">${money(so.items_cost + so.shipping_cost)}</td>
-        <td class="muted">
-          ${so.sent_at ? html`sent ${shortDate(so.sent_at)}<br />` : ''}${so.accepted_at
-            ? html`accepted ${shortDate(so.accepted_at)}<br />`
-            : ''}${so.shipped_at ? html`shipped ${shortDate(so.shipped_at)}` : ''}
-        </td>
-        <td>
-          ${so.tracking_number ? html`<code>${so.tracking_number}</code> ${so.tracking_company || ''}` : ''}
-          ${so.status === 'shipped'
-            ? html`<br />${so.fulfillment_synced
-                  ? html`<span class="badge ok">in Shopify</span>`
-                  : html`<span class="badge warn">not in Shopify yet</span>`}`
-            : ''}
-        </td>
-        <td>
-          ${open
-            ? html`<details>
-                <summary>Update</summary>
-                <form method="post" action="/admin/supplier-orders/${so.id}/update" style="margin:8px 0">
-                  <input type="hidden" name="action" value="shipped" />
-                  <label>Tracking number<input name="tracking_number" required /></label>
-                  <label>Carrier<input name="tracking_company" /></label>
-                  <label>Tracking URL<input name="tracking_url" type="url" /></label>
-                  <button>Mark shipped</button>
-                </form>
-                ${so.status !== 'accepted'
-                  ? html`<form method="post" action="/admin/supplier-orders/${so.id}/update" class="inline">
-                      <input type="hidden" name="action" value="accepted" /><button class="secondary">Mark accepted</button>
-                    </form>`
-                  : ''}
-                <form method="post" action="/admin/supplier-orders/${so.id}/update" class="inline">
-                  <input type="hidden" name="action" value="rejected" /><input
-                    type="hidden"
-                    name="reason"
-                    value="marked rejected from dashboard"
-                  />
-                  <button class="danger">Supplier declined</button>
-                </form>
-                <p class="muted">Supplier link: <code>${portal}</code></p>
-                ${so.dispatch_method === 'manual'
-                  ? html`<p class="muted">Message to send them:</p>
-                      <textarea readonly class="message">${purchaseOrderText(service.buildPurchaseOrder(so))}</textarea>`
-                  : ''}
-              </details>`
-            : ''}
-          ${so.status === 'shipped' && !so.fulfillment_synced
-            ? html`<form method="post" action="/admin/supplier-orders/${so.id}/sync" class="inline">
-                <button class="secondary">Push to Shopify</button>
-              </form>`
-            : ''}
-        </td>
-      </tr>`;
+          <td>${so.id}</td>
+          <td>${so.supplier_name}<br /><span class="muted">${METHODS[so.dispatch_method]}</span></td>
+          <td>
+            ${badge(so.status)}${so.status_reason ? html`<br /><span class="muted">${so.status_reason}</span>` : ''}
+            ${so.last_error && so.status === 'pending' ? html`<br /><span class="muted">Last error: ${so.last_error}</span>` : ''}
+          </td>
+          <td class="num">${money(so.items_cost + so.shipping_cost)}</td>
+          <td class="muted">
+            ${so.sent_at ? html`sent ${shortDate(so.sent_at)}<br />` : ''}${so.accepted_at
+              ? html`accepted ${shortDate(so.accepted_at)}<br />`
+              : ''}${so.shipped_at ? html`shipped ${shortDate(so.shipped_at)}<br />` : ''}${deliveryState(messages)}
+          </td>
+          <td>
+            ${so.tracking_number ? html`<code>${so.tracking_number}</code> ${so.tracking_company || ''}` : ''}
+            ${so.status === 'shipped'
+              ? html`<br />${so.fulfillment_synced
+                    ? html`<span class="badge ok">in Shopify</span>`
+                    : html`<span class="badge warn">not in Shopify yet</span>`}`
+              : ''}
+          </td>
+          <td>
+            ${so.status === 'sent' && so.dispatch_method === 'manual' ? chatButton(so.supplier_phone, message) : ''}
+            ${open
+              ? html`<details>
+                  <summary>Update</summary>
+                  <form method="post" action="/admin/supplier-orders/${so.id}/update" style="margin:8px 0">
+                    <input type="hidden" name="action" value="shipped" />
+                    <label>Tracking number<input name="tracking_number" required /></label>
+                    <label>Carrier<input name="tracking_company" /></label>
+                    <label>Tracking URL<input name="tracking_url" type="url" /></label>
+                    <button>Mark shipped</button>
+                  </form>
+                  ${so.status !== 'accepted'
+                    ? html`<form method="post" action="/admin/supplier-orders/${so.id}/update" class="inline">
+                        <input type="hidden" name="action" value="accepted" /><button class="secondary">Mark accepted</button>
+                      </form>`
+                    : ''}
+                  <form method="post" action="/admin/supplier-orders/${so.id}/update" class="inline">
+                    <input type="hidden" name="action" value="rejected" /><input
+                      type="hidden"
+                      name="reason"
+                      value="marked rejected from dashboard"
+                    />
+                    <button class="danger">Supplier declined</button>
+                  </form>
+                  <p class="muted">Supplier link: <code>${portal}</code></p>
+                  ${so.dispatch_method === 'manual'
+                    ? html`<p class="muted">Message to send them:</p>
+                        <textarea readonly class="message">${message}</textarea>`
+                    : ''}
+                </details>`
+              : ''}
+            ${so.status === 'shipped' && !so.fulfillment_synced
+              ? html`<form method="post" action="/admin/supplier-orders/${so.id}/sync" class="inline">
+                  <button class="secondary">Push to Shopify</button>
+                </form>`
+              : ''}
+          </td>
+        </tr>
+        ${repliesRow(messages, so.supplier_name, 7)}`;
     }
   });
 
@@ -464,7 +479,7 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
       const so = await service.chooseQuote(quote.id, { itemIds });
       if (so.status === 'pending') return { err: `You chose ${supplier.name}, but sending the order failed. It is retried automatically.` };
       if (supplier.dispatch_method === 'manual') {
-        return { msg: `You chose ${supplier.name}. Send them the order yourself: open "Update" under Purchase orders for the message.` };
+        return { msg: `You chose ${supplier.name}. Send them the order yourself: the message is under Purchase orders.` };
       }
       return { msg: `You chose ${supplier.name}. The order was sent to them.` };
     }),
@@ -570,6 +585,7 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
     const supplier = repo.listSuppliers().find((s) => s.id === Number(req.params.id));
     if (!supplier) return res.status(404).send('Supplier not found');
     const offers = repo.listOffersForSupplier(supplier.id);
+    const messages = repo.listWhatsAppMessages({ supplierId: supplier.id, limit: 30 });
     render(req, res, {
       title: supplier.name,
       active: '/admin/suppliers',
@@ -648,6 +664,10 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
         <h2>Settings</h2>
         <div class="card">${supplierForm({ action: `/admin/suppliers/${supplier.id}`, button: 'Save', supplier })}</div>
 
+        ${messages.length
+          ? html`<h2>WhatsApp messages</h2>
+              <div class="card">${messageTable(messages)}</div>`
+          : ''}
         <h2>Integration</h2>
         <div class="card">
           <p>Suppliers with their own system can use the API with this key:</p>
@@ -800,6 +820,7 @@ function supplierForm({ action, button, supplier = {} }) {
           )}
         </select></label
       >
+      <label>WhatsApp number<input name="phone" type="tel" value="${supplier.phone || ''}" placeholder="+92 300 1234567" /></label>
       <label>Email<input name="email" type="email" value="${supplier.email || ''}" /></label>
       <label>Webhook URL<input name="webhook_url" type="url" value="${supplier.webhook_url || ''}" size="30" /></label>
       <label>Your rating (1–5)<input name="rating" type="number" min="1" max="5" step="0.5" value="${supplier.rating ?? 4}" /></label>
@@ -807,6 +828,10 @@ function supplierForm({ action, button, supplier = {} }) {
         ? html`<label>Active<input type="checkbox" name="active" value="1" ${supplier.active ? html` checked` : ''} /></label>`
         : ''}
     </div>
+    <p class="muted">
+      Fill in the WhatsApp number or email for the way you chose. Tell suppliers first that you will message them on WhatsApp; Meta requires
+      their agreement.
+    </p>
     <label style="margin-top:10px">Notes<input name="notes" value="${supplier.notes || ''}" /></label>
     <p><button>${button}</button></p>
   </form>`;

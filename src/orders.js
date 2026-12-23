@@ -67,6 +67,7 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
       id: supplierOrder.id,
       reference: `${order.name}-${supplierOrder.id}`,
       order_name: order.name,
+      currency: order.currency,
       created_at: supplierOrder.created_at,
       supplier: { id: supplier.id, name: supplier.name },
       ship_to: buildShipTo(order),
@@ -227,25 +228,32 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
     try {
       await dispatcher.sendPurchaseOrder(supplier, buildPurchaseOrder(supplierOrder));
       repo.updateSupplierOrder(supplierOrderId, { status: 'sent', sent_at: now(), dispatch_attempts: attempts, last_error: null });
-      const how = { email: `emailed to ${supplier.email}`, webhook: 'sent to supplier API', manual: 'ready for you to place manually' };
+      const how = {
+        whatsapp: `sent on WhatsApp to ${supplier.phone}`,
+        email: `emailed to ${supplier.email}`,
+        webhook: 'sent to supplier API',
+        manual: 'ready for you to place manually',
+      };
       event(supplierOrder.order_id, `Purchase order #${supplierOrderId} ${how[supplier.dispatch_method]} (${supplier.name}).`, {
         supplierOrderId,
       });
     } catch (err) {
-      repo.updateSupplierOrder(supplierOrderId, { dispatch_attempts: attempts, last_error: err.message });
-      event(
-        supplierOrder.order_id,
-        `Sending purchase order #${supplierOrderId} to ${supplier.name} failed (attempt ${attempts}): ${err.message}`,
-        {
-          level: 'warn',
-          supplierOrderId,
-        },
-      );
-      if (attempts >= config.jobs.maxDispatchAttempts) {
-        await releaseAndReroute(supplierOrderId, 'failed', `could not be delivered after ${attempts} attempts`);
-      }
+      await dispatchFailed(supplierOrder, attempts, err.message);
     }
     return repo.getSupplierOrder(supplierOrderId);
+  }
+
+  // Leaves the purchase order pending, so it is sent again, until it has failed too often.
+  async function dispatchFailed({ id, order_id: orderId, supplier_id: supplierId }, attempts, reason) {
+    repo.updateSupplierOrder(id, { status: 'pending', dispatch_attempts: attempts, last_error: reason });
+    const { name } = repo.getSupplier(supplierId);
+    event(orderId, `Sending purchase order #${id} to ${name} failed (attempt ${attempts}): ${reason}`, {
+      level: 'warn',
+      supplierOrderId: id,
+    });
+    if (attempts >= config.jobs.maxDispatchAttempts) {
+      await releaseAndReroute(id, 'failed', `could not be delivered after ${attempts} attempts`);
+    }
   }
 
   // Take the items back from a supplier and give them to the next best one.
@@ -267,15 +275,19 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
     try {
       await dispatcher.sendCancellation(supplier, buildPurchaseOrder(supplierOrder), reason);
     } catch (err) {
-      event(supplierOrder.order_id, `Could not tell ${supplier.name} to cancel purchase order #${supplierOrder.id}: ${err.message}`, {
-        level: 'error',
-        supplierOrderId: supplierOrder.id,
-      });
-      await alertAdmin(
-        `Tell ${supplier.name} to cancel purchase order #${supplierOrder.id}`,
-        `Automatic cancellation failed (${err.message}). Contact ${supplier.name} so they do not ship it.`,
-      );
+      await cancellationFailed(supplierOrder, supplier, err.message);
     }
+  }
+
+  async function cancellationFailed(supplierOrder, supplier, reason) {
+    event(supplierOrder.order_id, `Could not tell ${supplier.name} to cancel purchase order #${supplierOrder.id}: ${reason}`, {
+      level: 'error',
+      supplierOrderId: supplierOrder.id,
+    });
+    await alertAdmin(
+      `Tell ${supplier.name} to cancel purchase order #${supplierOrder.id}`,
+      `Automatic cancellation failed (${reason}). Contact ${supplier.name} so they do not ship it.`,
+    );
   }
 
   // Runs fn after any earlier work on the same order, so a webhook, a supplier update and a
@@ -400,6 +412,42 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
         await settle(orderId);
         return repo.getQuote(quoteId);
       });
+    },
+
+    // ---- WhatsApp (see whatsapp/inbox.js) ------------------------------------
+
+    // WhatsApp accepts a message first and may report later that it could not be delivered.
+    messageUndelivered(messageId, reason) {
+      const message = repo.getWhatsAppMessage(messageId);
+      return withOrderLock(message.order_id, async () => {
+        // An old report must not undo a newer attempt.
+        if (!repo.isLatestWhatsAppMessage(message)) return;
+        if (message.kind === 'quote_request') {
+          quoteDesk.undelivered(message.quote_id, reason);
+        } else {
+          const so = repo.getSupplierOrder(message.supplier_order_id);
+          if (message.kind === 'cancellation') await cancellationFailed(so, repo.getSupplier(so.supplier_id), reason);
+          else if (so.status === 'sent') await dispatchFailed(so, so.dispatch_attempts, reason);
+        }
+        await settle(message.order_id);
+      });
+    },
+
+    // Prices are never read from free text: "3.60 for 10+" or "4.20 no ship" would order at the wrong price.
+    async supplierWrote(messageId) {
+      const message = repo.getWhatsAppMessage(messageId);
+      const order = message.order_id && repo.getOrder(message.order_id);
+      const who = message.supplier_id ? repo.getSupplier(message.supplier_id).name : message.sender || 'Someone';
+      if (order) event(order.id, `${who} wrote on WhatsApp: “${message.body}”`, { supplierOrderId: message.supplier_order_id });
+      const unsure = message.unsure ? ' This supplier has other open orders too, so it may be about one of those.' : '';
+      await alertAdmin(
+        `${message.supplier_id ? who : 'Someone who is not a supplier'} wrote on WhatsApp${order ? ` (order ${order.name})` : ''}`,
+        `${who}:\n\n${message.body}\n\n${
+          order
+            ? `Open the order to enter their price or answer them: ${config.publicUrl}/admin/orders/${order.id}${unsure}`
+            : 'This message could not be linked to an order.'
+        }`,
+      );
     },
 
     async cancelShopifyOrder(payload) {

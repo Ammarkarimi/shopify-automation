@@ -78,6 +78,10 @@ const STYLE = `
   .picks p { margin:4px 0 12px; }
   .pick { border-color:var(--accent); }
   label.check { flex-direction:row; align-items:start; gap:8px; font-size:14px; color:var(--text); margin-bottom:4px; }
+  a.button { display:inline-block; white-space:nowrap; padding:7px 14px; border-radius:6px; background:var(--accent); color:#fff; text-decoration:none; }
+  input[name^=price_] { width:110px; }
+  .message { white-space:pre-wrap; overflow-wrap:anywhere; }
+  tr.replies td { background:color-mix(in srgb, var(--accent) 7%, transparent); }
   details { margin-top:8px; }
   summary { cursor:pointer; color:var(--accent); }
   details + form { margin-top:8px; }

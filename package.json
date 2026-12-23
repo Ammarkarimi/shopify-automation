@@ -13,6 +13,7 @@
     "test": "node --disable-warning=ExperimentalWarning --test \"test/**/*.test.js\"",
     "seed": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env scripts/seed.js",
     "register-webhooks": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env scripts/register-webhooks.js",
+    "setup-whatsapp": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env scripts/setup-whatsapp.js",
     "simulate-order": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env scripts/simulate-order.js",
     "format": "prettier --write src scripts test",
     "lint": "prettier --check src scripts test"

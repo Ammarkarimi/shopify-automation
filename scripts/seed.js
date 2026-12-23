@@ -41,4 +41,4 @@ for (const { supplier, offers } of suppliers) {
   for (const offer of offers) repo.upsertOffer(created.id, offer);
   console.log(`Added ${created.name} with ${offers.length} product(s).`);
 }
-console.log('Done. Demo suppliers use the "manual" method; switch them to email or webhook on their dashboard page.');
+console.log('Done. Demo suppliers use the "manual" method; switch them to WhatsApp or email on their dashboard page.');

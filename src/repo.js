@@ -38,16 +38,25 @@ export function createRepo(db) {
 
     // ---- suppliers -------------------------------------------------------
 
-    createSupplier({ name, email = null, dispatch_method = 'email', webhook_url = null, rating = 4, notes = null, active = 1 }) {
+    createSupplier({
+      name,
+      email = null,
+      phone = null,
+      dispatch_method = 'email',
+      webhook_url = null,
+      rating = 4,
+      notes = null,
+      active = 1,
+    }) {
       const { lastInsertRowid } = q(
-        `INSERT INTO suppliers (name, email, dispatch_method, webhook_url, api_key, rating, notes, active)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(name, email, dispatch_method, webhook_url, newApiKey(), rating, notes, active ? 1 : 0);
+        `INSERT INTO suppliers (name, email, phone, dispatch_method, webhook_url, api_key, rating, notes, active)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(name, email, phone, dispatch_method, webhook_url, newApiKey(), rating, notes, active ? 1 : 0);
       return repo.getSupplier(Number(lastInsertRowid));
     },
 
     updateSupplier(id, fields) {
-      update('suppliers', ['name', 'email', 'dispatch_method', 'webhook_url', 'rating', 'notes', 'active'], id, fields);
+      update('suppliers', ['name', 'email', 'phone', 'dispatch_method', 'webhook_url', 'rating', 'notes', 'active'], id, fields);
       return repo.getSupplier(id);
     },
 
@@ -58,6 +67,10 @@ export function createRepo(db) {
 
     getSupplier(id) {
       return q('SELECT * FROM suppliers WHERE id = ?').get(id);
+    },
+
+    findSupplierByPhone(phone) {
+      return q('SELECT * FROM suppliers WHERE phone = ? ORDER BY active DESC, id LIMIT 1').get(phone);
     },
 
     getSupplierByApiKey(apiKey) {
@@ -317,7 +330,7 @@ export function createRepo(db) {
     // Quotes of an order, each with its items.
     listQuotesForOrder(orderId) {
       return q(`
-        SELECT qu.*, s.name AS supplier_name, s.dispatch_method FROM quotes qu
+        SELECT qu.*, s.name AS supplier_name, s.dispatch_method, s.phone AS supplier_phone FROM quotes qu
         JOIN suppliers s ON s.id = qu.supplier_id WHERE qu.order_id = ? ORDER BY qu.id`)
         .all(orderId)
         .map((quote) => ({ ...quote, items: repo.listQuoteItems(quote.id) }));
@@ -360,7 +373,7 @@ export function createRepo(db) {
 
     listSupplierOrdersForOrder(orderId) {
       return q(`
-        SELECT so.*, s.name AS supplier_name, s.dispatch_method FROM supplier_orders so
+        SELECT so.*, s.name AS supplier_name, s.dispatch_method, s.phone AS supplier_phone FROM supplier_orders so
         JOIN suppliers s ON s.id = so.supplier_id WHERE so.order_id = ? ORDER BY so.id`).all(orderId);
     },
 
@@ -393,6 +406,85 @@ export function createRepo(db) {
     // supplier id -> reliability between 0 and 1.
     reliabilityBySupplier() {
       return new Map(repo.listSuppliers().map((s) => [s.id, s.reliability]));
+    },
+
+    // ---- WhatsApp messages ---------------------------------------------------
+
+    // Returns null when WhatsApp delivers a message we already have.
+    addWhatsAppMessage(message) {
+      const cols = [
+        'wamid',
+        'direction',
+        'kind',
+        'supplier_id',
+        'order_id',
+        'quote_id',
+        'supplier_order_id',
+        'status',
+        'unsure',
+        'wa_id',
+        'user_id',
+        'sender',
+        'body',
+      ].filter((col) => message[col] !== undefined && message[col] !== null);
+      if (message.wamid && repo.getWhatsAppMessageByWamid(message.wamid)) return null;
+      const { lastInsertRowid } = q(`INSERT INTO whatsapp_messages (${cols.join(', ')}) VALUES (${placeholders(cols)})`).run(
+        ...cols.map((col) => message[col]),
+      );
+      return repo.getWhatsAppMessage(Number(lastInsertRowid));
+    },
+
+    getWhatsAppMessage(id) {
+      return q('SELECT * FROM whatsapp_messages WHERE id = ?').get(id);
+    },
+
+    getWhatsAppMessageByWamid(wamid) {
+      return q('SELECT * FROM whatsapp_messages WHERE wamid = ?').get(wamid);
+    },
+
+    updateWhatsAppMessage(id, fields) {
+      update('whatsapp_messages', ['wamid', 'status', 'error', 'wa_id', 'user_id'], id, fields);
+    },
+
+    // The last message we sent to this person, by their number or WhatsApp user id.
+    lastWhatsAppMessageTo({ waId, userId }) {
+      return q(`
+        SELECT * FROM whatsapp_messages WHERE direction = 'out' AND status != 'failed' AND (wa_id = ? OR user_id = ?)
+        ORDER BY id DESC LIMIT 1`).get(waId ?? null, userId ?? null);
+    },
+
+    // Whether a newer message of the same kind was sent about the same quote or purchase order.
+    isLatestWhatsAppMessage({ id, kind, quote_id, supplier_order_id }) {
+      return !q(`
+        SELECT 1 FROM whatsapp_messages
+        WHERE direction = 'out' AND id > ? AND kind = ? AND quote_id IS ? AND supplier_order_id IS ?`).get(
+        id,
+        kind,
+        quote_id,
+        supplier_order_id,
+      );
+    },
+
+    listWhatsAppMessages({ orderId, supplierId, direction, limit = 500 }) {
+      const where = [
+        orderId && ['m.order_id = ?', orderId],
+        supplierId && ['m.supplier_id = ?', supplierId],
+        direction && ['m.direction = ?', direction],
+      ].filter(Boolean);
+      return q(`
+        SELECT m.*, s.name AS supplier_name, o.name AS order_name FROM whatsapp_messages m
+        LEFT JOIN suppliers s ON s.id = m.supplier_id LEFT JOIN orders o ON o.id = m.order_id
+        WHERE ${where.map(([sql]) => sql).join(' AND ')} ORDER BY m.id DESC LIMIT ?`).all(...where.map(([, value]) => value), limit);
+    },
+
+    // Orders this supplier still has an open price request or purchase order for.
+    openOrderIdsForSupplier(supplierId) {
+      return q(`
+        SELECT qu.order_id FROM quotes qu JOIN orders o ON o.id = qu.order_id
+          WHERE qu.supplier_id = ? AND qu.status IN ('requested', 'quoted') AND o.status IN ('awaiting_quotes', 'choose_supplier')
+        UNION SELECT order_id FROM supplier_orders WHERE supplier_id = ? AND status IN ('sent', 'accepted')`)
+        .all(supplierId, supplierId)
+        .map((row) => row.order_id);
     },
 
     // ---- events & bookkeeping ---------------------------------------------

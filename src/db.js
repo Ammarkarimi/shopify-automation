@@ -172,6 +172,49 @@ export const MIGRATIONS = [
     PRIMARY KEY (quote_id, order_item_id)
   );
   `,
+  `
+  -- WhatsApp joins the ways to reach a supplier. The list of methods is checked in the app (web/admin.js),
+  -- so the next one needs no new table.
+  CREATE TABLE suppliers_new (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT,
+    phone TEXT,
+    dispatch_method TEXT NOT NULL DEFAULT 'email',
+    webhook_url TEXT,
+    api_key TEXT NOT NULL UNIQUE,
+    rating REAL NOT NULL DEFAULT 4 CHECK (rating BETWEEN 1 AND 5),
+    active INTEGER NOT NULL DEFAULT 1,
+    notes TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  INSERT INTO suppliers_new (id, name, email, dispatch_method, webhook_url, api_key, rating, active, notes, created_at)
+    SELECT id, name, email, dispatch_method, webhook_url, api_key, rating, active, notes, created_at FROM suppliers;
+  DROP TABLE suppliers;
+  ALTER TABLE suppliers_new RENAME TO suppliers;
+
+  -- Every WhatsApp message sent (out) and received (in). wamid is WhatsApp's own id for it.
+  CREATE TABLE whatsapp_messages (
+    id INTEGER PRIMARY KEY,
+    wamid TEXT UNIQUE,
+    direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+    kind TEXT NOT NULL,
+    supplier_id INTEGER REFERENCES suppliers(id) ON DELETE CASCADE,
+    order_id INTEGER REFERENCES orders(id) ON DELETE CASCADE,
+    quote_id INTEGER REFERENCES quotes(id) ON DELETE CASCADE,
+    supplier_order_id INTEGER REFERENCES supplier_orders(id) ON DELETE CASCADE,
+    status TEXT NOT NULL,
+    error TEXT,
+    unsure INTEGER NOT NULL DEFAULT 0, -- received, but it could be about another open order
+    wa_id TEXT,                        -- the other side's number without "+", if WhatsApp shares it
+    user_id TEXT,                      -- the other side's WhatsApp user id
+    sender TEXT,                       -- who wrote, when it is none of our suppliers
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX whatsapp_messages_order ON whatsapp_messages (order_id);
+  CREATE INDEX whatsapp_messages_supplier ON whatsapp_messages (supplier_id);
+  `,
 ];
 
 export function openDatabase(path) {
@@ -184,11 +227,20 @@ export function openDatabase(path) {
 
 export function migrate(db) {
   const { user_version: current } = db.prepare('PRAGMA user_version').get();
-  for (let version = current; version < MIGRATIONS.length; version++) {
-    transaction(db, () => {
-      db.exec(MIGRATIONS[version]);
-      db.exec(`PRAGMA user_version = ${version + 1}`);
-    });
+  if (current >= MIGRATIONS.length) return;
+  // With foreign keys on, replacing a table would delete every row that refers to it.
+  db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    for (let version = current; version < MIGRATIONS.length; version++) {
+      transaction(db, () => {
+        db.exec(MIGRATIONS[version]);
+        const broken = db.prepare('PRAGMA foreign_key_check').all();
+        if (broken.length) throw new Error(`Database upgrade ${version + 1} would leave ${broken.length} broken reference(s).`);
+        db.exec(`PRAGMA user_version = ${version + 1}`);
+      });
+    }
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
   }
 }
 

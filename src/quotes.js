@@ -152,17 +152,29 @@ export function createQuoteDesk({ repo, dispatcher, config, event, buildShipTo, 
       if (repo.getQuote(quoteId).status !== 'pending') return;
       repo.updateQuote(quoteId, { status: 'requested', requested_at: now(), send_attempts: attempts, last_error: null });
       const how = {
+        whatsapp: `Asked ${supplier.name} for a price on WhatsApp (${supplier.phone}).`,
         email: `Asked ${supplier.name} for a price by email (${supplier.email}).`,
         webhook: `Asked ${supplier.name} for a price through their API.`,
         manual: `Ask ${supplier.name} for a price yourself, then enter it on this page.`,
       };
       event(quote.order_id, how[supplier.dispatch_method]);
     } catch (err) {
-      if (repo.getQuote(quoteId).status !== 'pending') return;
-      const failed = attempts >= config.jobs.maxDispatchAttempts;
-      repo.updateQuote(quoteId, { status: failed ? 'failed' : 'pending', send_attempts: attempts, last_error: err.message });
-      event(quote.order_id, `Asking ${supplier.name} for a price failed (attempt ${attempts}): ${err.message}`, { level: 'warn' });
+      if (repo.getQuote(quoteId).status === 'pending') sendFailed(quote, attempts, err.message);
     }
+  }
+
+  // Leaves the request pending, so it is sent again, until it has failed too often.
+  function sendFailed(quote, attempts, reason) {
+    const failed = attempts >= config.jobs.maxDispatchAttempts;
+    repo.updateQuote(quote.id, { status: failed ? 'failed' : 'pending', send_attempts: attempts, last_error: reason });
+    const { name } = repo.getSupplier(quote.supplier_id);
+    event(quote.order_id, `Asking ${name} for a price failed (attempt ${attempts}): ${reason}`, { level: 'warn' });
+  }
+
+  // A request that looked sent turned out not to have arrived.
+  function undelivered(quoteId, reason) {
+    const quote = repo.getQuote(quoteId);
+    if (quote.status === 'requested') sendFailed(quote, quote.send_attempts, reason);
   }
 
   // Ask every supplier that lists an unassigned item, ships there, and was not asked for it yet.
@@ -343,8 +355,10 @@ export function createQuoteDesk({ repo, dispatcher, config, event, buildShipTo, 
         const days = row.quote.delivery_days === null ? '' : `, ${row.quote.delivery_days} day(s)`;
         return `- ${row.quote.supplier_name}: ${row.total.toFixed(2)} ${currency}${days}${tags.length ? `  [${tags.join(', ')}]` : ''}`;
       });
+    const notReached = rows.filter((row) => row.quote.status === 'failed').map((row) => row.quote.supplier_name);
+    if (notReached.length) lines.push('', `Could not be reached: ${notReached.join(', ')}`);
     return lines.join('\n');
   }
 
-  return { requestQuotes, send, status, comparison, answer, choose, askAgain, outcome, buildQuoteRequest, isWaiting, summary };
+  return { requestQuotes, send, undelivered, status, comparison, answer, choose, askAgain, outcome, buildQuoteRequest, isWaiting, summary };
 }

@@ -2,6 +2,9 @@ import express from 'express';
 import { verifyShopifyWebhook } from './shopify/webhooks.js';
 import { adminRouter } from './web/admin.js';
 import { supplierApiRouter, supplierPortalRouter } from './web/supplier.js';
+import { verifyWhatsAppSignature } from './whatsapp/client.js';
+import { createWhatsAppInbox } from './whatsapp/inbox.js';
+import { pageForCode } from './whatsapp/templates.js';
 
 const ORDER_TOPICS = new Set(['orders/create', 'orders/paid', 'orders/updated']);
 
@@ -49,6 +52,38 @@ export function createApp(deps) {
       throw err;
     }
     res.status(200).send('ok');
+  });
+
+  // Meta checks the address once, when the webhook is set up.
+  app.get('/webhooks/whatsapp', (req, res) => {
+    if (req.query['hub.mode'] !== 'subscribe' || req.query['hub.verify_token'] !== config.whatsapp.verifyToken) return res.sendStatus(403);
+    res.type('text/plain').send(String(req.query['hub.challenge'] ?? ''));
+  });
+
+  const receiveWhatsApp = createWhatsAppInbox(deps);
+  app.post('/webhooks/whatsapp', express.raw({ type: '*/*', limit: '5mb' }), (req, res) => {
+    if (!verifyWhatsAppSignature(req.body, req.get('X-Hub-Signature-256'), config.whatsapp.appSecret)) {
+      logger.warn('Rejected a WhatsApp webhook with an invalid signature. Check WHATSAPP_APP_SECRET.');
+      return res.status(401).send('invalid signature');
+    }
+    let payload;
+    try {
+      payload = JSON.parse(req.body.toString('utf8'));
+    } catch {
+      return res.status(400).send('invalid JSON');
+    }
+    // Everything is stored by now; emails and new attempts continue in the background.
+    for (const work of receiveWhatsApp(payload)) {
+      work.catch((err) => logger.error(`Handling a WhatsApp update failed: ${err.stack}`));
+    }
+    res.status(200).send('ok');
+  });
+
+  // Where the buttons in our WhatsApp messages point.
+  app.get('/s/:code', (req, res) => {
+    const page = pageForCode(req.params.code);
+    if (!page) return res.status(404).send('Not found');
+    res.redirect(302, page);
   });
 
   app.use('/api/supplier', express.json({ limit: '2mb' }), supplierApiRouter(deps));
