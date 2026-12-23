@@ -59,6 +59,7 @@ const STYLE = `
   th { color:var(--muted); font-weight:500; font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
   td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
   .muted { color:var(--muted); }
+  .nowrap { white-space:nowrap; }
   .badge { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); white-space:nowrap; }
   .badge.ok { color:var(--ok); border-color:currentColor; } .badge.warn { color:var(--warn); border-color:currentColor; }
   .badge.bad { color:var(--bad); border-color:currentColor; }
@@ -67,11 +68,21 @@ const STYLE = `
   label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
   input, select, textarea { font:inherit; padding:7px 9px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--text); }
   textarea { width:100%; min-height:120px; font-family:ui-monospace, monospace; font-size:13px; }
-  button { font:inherit; padding:7px 14px; border-radius:6px; border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
+  button { white-space:nowrap; font:inherit; padding:7px 14px; border-radius:6px; border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
   button.secondary { background:transparent; color:var(--accent); }
   button.danger { background:transparent; color:var(--bad); border-color:var(--bad); }
   code { font-family:ui-monospace, monospace; font-size:12px; word-break:break-all; }
   td code { white-space:nowrap; word-break:normal; }
+  tr.best td { background:color-mix(in srgb, var(--ok) 8%, transparent); }
+  .picks { grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); }
+  .picks p { margin:4px 0 12px; }
+  .pick { border-color:var(--accent); }
+  label.check { flex-direction:row; align-items:start; gap:8px; font-size:14px; color:var(--text); margin-bottom:4px; }
+  details { margin-top:8px; }
+  summary { cursor:pointer; color:var(--accent); }
+  details + form { margin-top:8px; }
+  textarea.message { min-width:320px; min-height:260px; }
+  .popout { min-width:380px; }
   .flash { padding:10px 14px; border-radius:8px; margin-bottom:16px; border:1px solid var(--line); background:var(--card); }
   .flash.error { border-color:var(--bad); color:var(--bad); }
 `;
@@ -110,6 +121,16 @@ const STATUS_TONE = {
   pending: '',
   received: '',
   needs_attention: 'bad',
+  awaiting_quotes: '',
+  choose_supplier: 'warn',
+  not_chosen_yet: 'warn',
+  unassigned: 'bad',
+  best_price: 'ok',
+  lowest: 'ok',
+  chosen: 'ok',
+  cannot_supply: 'warn',
+  no_answer: 'warn',
+  not_reached: 'bad',
   error: 'bad',
   warning: 'warn',
   failed: 'bad',

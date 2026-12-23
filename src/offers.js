@@ -39,12 +39,9 @@ export function validateOffer(input) {
   const text = (value) => (value === undefined || value === null ? '' : String(value).trim());
   const sku = text(input.sku);
   if (!sku) throw new Error('SKU is required.');
-  const number = (key, { required = false, integer = false, fallback = null } = {}) => {
+  const number = (key, { integer = false, fallback = null } = {}) => {
     const raw = text(input[key]);
-    if (raw === '') {
-      if (required) throw new Error(`${key} is required for SKU ${sku}.`);
-      return fallback;
-    }
+    if (raw === '') return fallback;
     const value = Number(raw);
     if (!Number.isFinite(value) || value < 0) throw new Error(`${key} must be a non-negative number for SKU ${sku}.`);
     return integer ? Math.floor(value) : value;
@@ -56,7 +53,7 @@ export function validateOffer(input) {
   return {
     sku,
     supplier_sku: text(input.supplier_sku) || null,
-    cost: number('cost', { required: true }),
+    cost: number('cost'), // optional: suppliers can quote per order instead
     shipping_cost: number('shipping_cost', { fallback: 0 }),
     shipping_days: number('shipping_days', { integer: true, fallback: 7 }),
     stock: number('stock', { integer: true, fallback: null }),

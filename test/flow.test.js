@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, test } from 'node:test';
 import { ADMIN_AUTH, eventually, listen, makeHarness, postWebhook, shopifyOrder } from './helpers.js';
 
-describe('order flow', () => {
+describe('order flow with automatic supplier selection', () => {
   let h;
   let server;
   let cheap;
@@ -10,7 +10,7 @@ describe('order flow', () => {
   let euro;
 
   beforeEach(async () => {
-    h = makeHarness();
+    h = makeHarness({ SUPPLIER_SELECTION: 'auto' });
     server = await listen(h.app);
     cheap = h.repo.createSupplier({ name: 'Cheap', dispatch_method: 'webhook', webhook_url: 'https://cheap.example/po', rating: 4 });
     fast = h.repo.createSupplier({ name: 'Fast', dispatch_method: 'email', email: 'fast@example.com', rating: 4 });

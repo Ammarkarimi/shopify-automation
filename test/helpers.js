@@ -20,10 +20,16 @@ export function makeHarness(env = {}) {
   const logger = { debug() {}, info() {}, warn() {}, error() {} };
   const repo = createRepo(openDatabase(':memory:'));
 
+  const asked = [];
+  const mails = [];
   const sent = [];
   const cancelled = [];
   const failing = new Set();
   const dispatcher = {
+    async sendQuoteRequest(supplier, request) {
+      if (failing.has(supplier.id)) throw new Error('supplier endpoint down');
+      asked.push({ supplier, request });
+    },
     async sendPurchaseOrder(supplier, po) {
       if (failing.has(supplier.id)) throw new Error('supplier endpoint down');
       sent.push({ supplier, po });
@@ -44,9 +50,9 @@ export function makeHarness(env = {}) {
     },
   };
 
-  const service = createOrderService({ repo, shopify, dispatcher, mailer: null, config, logger });
+  const service = createOrderService({ repo, shopify, dispatcher, mailer: { sendMail: async (mail) => mails.push(mail) }, config, logger });
   const app = createApp({ repo, service, shopify, config, logger });
-  return { config, repo, service, app, sent, cancelled, failing, fulfillments, shopify };
+  return { config, repo, service, app, asked, mails, sent, cancelled, failing, fulfillments, shopify };
 }
 
 export async function listen(app) {

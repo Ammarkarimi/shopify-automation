@@ -12,6 +12,12 @@ function bool(value, fallback) {
   return ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase());
 }
 
+function oneOf(name, value, options) {
+  if (value === undefined || value === '') return options[0];
+  if (!options.includes(value)) throw new Error(`${name} must be one of: ${options.join(', ')} (got "${value}")`);
+  return value;
+}
+
 export function loadConfig(env = process.env) {
   const port = num(env.PORT, 3000);
   return {
@@ -52,6 +58,16 @@ export function loadConfig(env = process.env) {
       processUnpaid: bool(env.PROCESS_UNPAID_ORDERS, false),
     },
 
+    // How a supplier is picked for each order:
+    //  quotes - ask every supplier for a price, compare, and let a person choose
+    //  auto   - pick automatically from the price lists, without asking anyone
+    supplierSelection: oneOf('SUPPLIER_SELECTION', env.SUPPLIER_SELECTION, ['quotes', 'auto']),
+
+    quotes: {
+      // After this long, stop waiting for suppliers that have not answered (0 = wait for everyone).
+      deadlineHours: num(env.QUOTE_DEADLINE_HOURS, 24),
+    },
+
     routing: {
       weights: {
         cost: num(env.ROUTING_WEIGHT_COST, 0.5),
@@ -64,7 +80,7 @@ export function loadConfig(env = process.env) {
       enabled: bool(env.JOBS_ENABLED, true),
       intervalSeconds: num(env.JOBS_INTERVAL_SECONDS, 60),
       maxDispatchAttempts: num(env.MAX_DISPATCH_ATTEMPTS, 3),
-      // A supplier that has not accepted a purchase order in this time loses it to the next best one.
+      // A supplier that has not accepted a purchase order in this time loses it: you choose again (quotes) or the next best one gets it (auto).
       supplierAckTimeoutHours: num(env.SUPPLIER_ACK_TIMEOUT_HOURS, 48),
       inventorySyncMinutes: num(env.INVENTORY_SYNC_MINUTES, 30),
     },

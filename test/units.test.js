@@ -52,7 +52,7 @@ test('offer CSV import validates rows and accepts reordered headers', () => {
   );
   assert.throws(() => parseOfferCsv('sku,cost\nMUG,abc'), /Row 1: cost must be a non-negative number/);
   assert.throws(() => validateOffer({ sku: 'X', cost: 1, ships_to: 'USA' }), /two-letter country codes/);
-  assert.throws(() => validateOffer({ sku: 'X' }), /cost is required/);
+  assert.equal(validateOffer({ sku: 'X' }).cost, null, 'cost is optional: suppliers can quote per order');
 });
 
 test('inventory available = sum of active supplier stock', () => {

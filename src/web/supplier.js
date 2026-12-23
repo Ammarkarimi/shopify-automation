@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import { UpdateError } from '../orders.js';
+import { QuoteError } from '../quotes.js';
 import { badge, html, money, page } from './html.js';
+import { answerFromApi, answerFromForm, quoteFields } from './quotes.js';
 
 const OPEN_STATUSES = ['pending', 'sent', 'accepted'];
 const CLOSED_MESSAGES = {
@@ -72,6 +74,47 @@ export function supplierApiRouter({ repo, service }) {
     }
   });
 
+  const quoteJson = (quote) => ({
+    ...service.quotes.buildRequest(quote),
+    status: service.quotes.outcome(quote), // open, won, lost or cancelled
+    answered: ['quoted', 'declined'].includes(quote.status),
+    shipping_cost: quote.shipping_cost,
+    delivery_days: quote.delivery_days,
+  });
+
+  function ownQuote(req, res) {
+    const quote = repo.getQuote(Number(req.params.id));
+    if (!quote || quote.supplier_id !== req.supplier.id) {
+      res.status(404).json({ error: 'price request not found' });
+      return null;
+    }
+    return quote;
+  }
+
+  // Price requests that can still be answered.
+  router.get('/quotes', (req, res) => {
+    const quotes = repo.listQuotesForSupplier(req.supplier.id, ['pending', 'requested', 'quoted', 'declined', 'failed']).map(quoteJson);
+    res.json({ quotes: quotes.filter((quote) => quote.status === 'open') });
+  });
+
+  router.get('/quotes/:id', (req, res) => {
+    const quote = ownQuote(req, res);
+    if (quote) res.json(quoteJson(quote));
+  });
+
+  // { "items": [{ "sku", "unit_price" }], "shipping_cost"?, "delivery_days"?, "note"? } or { "declined": true, "reason"? }
+  router.post('/quotes/:id', async (req, res) => {
+    const quote = ownQuote(req, res);
+    if (!quote) return;
+    try {
+      const answer = answerFromApi(req.body, service.quotes.buildRequest(quote));
+      res.json(quoteJson(await service.answerQuote(quote.id, answer)));
+    } catch (err) {
+      if (!(err instanceof QuoteError)) throw err;
+      res.status(service.quotes.outcome(quote) === 'open' ? 400 : 409).json({ error: err.message });
+    }
+  });
+
   // { "items": [{ "sku": "...", "stock": 12, "cost": 4.5, "shipping_cost": 2, "shipping_days": 6, "active": true }] }
   // "sku" may be our store SKU or the supplier's own code. Omitted fields keep their current value.
   router.put('/inventory', (req, res) => {
@@ -108,7 +151,7 @@ export function supplierApiRouter({ repo, service }) {
   return router;
 }
 
-// Web page linked from purchase order emails, so suppliers without any system can accept and add tracking.
+// Web pages linked from our emails, so suppliers without any system can quote, accept and add tracking.
 export function supplierPortalRouter({ repo, service }) {
   const router = Router();
 
@@ -122,6 +165,124 @@ export function supplierPortalRouter({ repo, service }) {
     }
     return { so, token };
   }
+
+  function loadQuote(req, res) {
+    const id = Number(req.params.id);
+    const token = req.query.token || req.body?.token;
+    const quote = Number.isInteger(id) && repo.getQuote(id);
+    if (!quote || !service.verifyPortalToken(id, token, 'quote')) {
+      res.status(404).send('This link is invalid or has expired.');
+      return null;
+    }
+    return { quote, token };
+  }
+
+  router.get('/quotes/:id', (req, res) => {
+    const found = loadQuote(req, res);
+    if (!found) return;
+    const { quote, token } = found;
+    const request = service.quotes.buildRequest(quote);
+    const outcome = service.quotes.outcome(quote);
+    const a = request.deliver_to;
+    const flash = req.query.error
+      ? { type: 'error', message: req.query.error }
+      : req.query.done
+        ? { message: quote.status === 'declined' ? 'Thank you for letting us know.' : 'Thank you, we received your price.' }
+        : null;
+    const purchaseOrder =
+      outcome === 'won' &&
+      repo
+        .listSupplierOrdersForOrder(quote.order_id)
+        .findLast((so) => so.supplier_id === quote.supplier_id && [...OPEN_STATUSES, 'shipped'].includes(so.status));
+    const closed = {
+      won:
+        purchaseOrder &&
+        html`<strong>You got this order.</strong>
+          <a href="/supplier/orders/${purchaseOrder.id}?token=${service.portalToken(purchaseOrder.id)}"
+            >Open the order to see the full address and add tracking</a
+          >.`,
+      lost: 'This order went to another supplier. Thank you for your price. Please do not ship it.',
+      cancelled: 'We no longer need a price for this order. Please do not ship it.',
+    };
+    res.send(
+      page({
+        title: `Price request ${request.reference}`,
+        flash,
+        body: html`
+          <h1>Price request ${request.reference}</h1>
+          <p class="muted">
+            For ${request.supplier.name}.${outcome === 'open' ? ' This is only a price request. Please do not ship anything yet.' : ''}
+          </p>
+          ${outcome === 'open'
+            ? html`<div class="card">
+                <h2 style="margin-top:0">Deliver to</h2>
+                <div>
+                  ${[a.address1, a.address2, [a.city, a.province, a.zip].filter(Boolean).join(', '), a.country]
+                    .filter(Boolean)
+                    .map((line) => html`${line}<br />`)}
+                </div>
+              </div>`
+            : ''}
+          ${outcome === 'open'
+            ? html`<div class="card">
+                  <h2 style="margin-top:0">${quote.status === 'quoted' ? 'Your price' : 'What is your best price?'}</h2>
+                  <form method="post">
+                    <input type="hidden" name="token" value="${token}" />
+                    ${quoteFields(request, quote)}
+                    <p>
+                      <button name="action" value="quote">${quote.status === 'quoted' ? 'Change price' : 'Send price'}</button>
+                      ${request.reply_by && quote.status === 'requested'
+                        ? html`<span class="muted">Please answer by ${request.reply_by.slice(0, 16).replace('T', ' ')} UTC.</span>`
+                        : ''}
+                    </p>
+                  </form>
+                </div>
+                ${quote.status === 'declined'
+                  ? ''
+                  : html`<div class="card">
+                      <h2 style="margin-top:0">Can't supply it?</h2>
+                      <form method="post" class="row">
+                        <input type="hidden" name="token" value="${token}" />
+                        <label>Reason (optional)<input name="reason" placeholder="e.g. out of stock" /></label>
+                        <button name="action" value="decline" class="danger">We can't supply this</button>
+                      </form>
+                    </div>`}`
+            : html`<div class="card">
+                <table>
+                  <tr>
+                    <th class="num">Qty</th>
+                    <th>Product</th>
+                    <th class="num">Your price</th>
+                  </tr>
+                  ${request.items.map(
+                    (i) =>
+                      html`<tr>
+                        <td class="num">${i.quantity}</td>
+                        <td>${i.title}${i.variant_title ? ` – ${i.variant_title}` : ''}</td>
+                        <td class="num">${i.unit_price === null ? '–' : money(i.unit_price, request.currency)}</td>
+                      </tr>`,
+                  )}
+                </table>
+                <p>${closed[outcome]}</p>
+              </div>`}
+        `,
+      }),
+    );
+  });
+
+  router.post('/quotes/:id', async (req, res) => {
+    const found = loadQuote(req, res);
+    if (!found) return;
+    const { quote, token } = found;
+    const back = (params) => res.redirect(303, `/supplier/quotes/${quote.id}?token=${encodeURIComponent(token)}&${params}`);
+    try {
+      await service.answerQuote(quote.id, answerFromForm(req.body, service.quotes.buildRequest(quote)));
+      back('done=1');
+    } catch (err) {
+      if (err instanceof QuoteError) return back(`error=${encodeURIComponent(err.message)}`);
+      throw err;
+    }
+  });
 
   router.get('/orders/:id', (req, res) => {
     const found = load(req, res);

@@ -5,7 +5,10 @@ import { syncInventoryToShopify } from '../inventory.js';
 import { parseOfferCsv, validateOffer } from '../offers.js';
 import { UpdateError } from '../orders.js';
 import { ACTIVE_SO_STATUSES } from '../repo.js';
+import { purchaseOrderText } from '../dispatch/index.js';
+import { QuoteError } from '../quotes.js';
 import { badge, html, money, page } from './html.js';
+import { answerFromForm, quoteSection } from './quotes.js';
 
 const NAV = [
   ['/admin', 'Dashboard'],
@@ -13,7 +16,16 @@ const NAV = [
   ['/admin/suppliers', 'Suppliers'],
   ['/admin/products', 'Products'],
 ];
-const ORDER_FILTERS = ['needs_attention', 'received', 'processing', 'partially_fulfilled', 'fulfilled', 'cancelled'];
+const ORDER_FILTERS = [
+  'choose_supplier',
+  'awaiting_quotes',
+  'needs_attention',
+  'received',
+  'processing',
+  'partially_fulfilled',
+  'fulfilled',
+  'cancelled',
+];
 const METHODS = { email: 'Email', webhook: 'Webhook (API)', manual: 'Manual (I place it myself)' };
 
 function safeEqual(a, b) {
@@ -48,6 +60,7 @@ function supplierFields(body) {
 
 export function adminRouter({ repo, service, shopify, config, logger }) {
   const router = Router();
+  const askForQuotes = config.supplierSelection === 'quotes';
 
   // HTTP basic auth with the credentials from ADMIN_USER / ADMIN_PASSWORD.
   router.use((req, res, next) => {
@@ -115,6 +128,7 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
     const stats = repo.stats({ days: 30 });
     const problems = configProblems(config);
     const attention = repo.listOrders({ status: 'needs_attention', limit: 20 });
+    const toChoose = repo.listOrders({ status: 'choose_supplier', limit: 50 });
     render(req, res, {
       title: 'Dashboard',
       active: '/admin',
@@ -144,6 +158,16 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
             <div class="label">Gross profit</div>
             <div class="value">${money(stats.profit)}</div>
           </div>
+          ${askForQuotes
+            ? html`<div class="stat">
+                  <div class="label">Waiting for your choice</div>
+                  <div class="value">${stats.byStatus.choose_supplier || 0}</div>
+                </div>
+                <div class="stat">
+                  <div class="label">Waiting for prices</div>
+                  <div class="value">${stats.byStatus.awaiting_quotes || 0}</div>
+                </div>`
+            : ''}
           <div class="stat">
             <div class="label">Needs attention</div>
             <div class="value">${stats.byStatus.needs_attention || 0}</div>
@@ -157,6 +181,10 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
           Gross profit = order totals (incl. shipping and tax charged) minus what suppliers charge you. Payment fees and ads are not
           included.
         </p>
+        ${askForQuotes
+          ? html`<h2>Choose a supplier</h2>
+              <div class="card">${ordersTable(toChoose)}</div>`
+          : ''}
         <h2>Needs attention</h2>
         <div class="card">${ordersTable(attention)}</div>
         <h2>Latest orders</h2>
@@ -195,7 +223,8 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
       .filter((so) => ACTIVE_SO_STATUSES.includes(so.status))
       .reduce((sum, so) => sum + so.items_cost + so.shipping_cost, 0);
     const address = order.shipping_address ? JSON.parse(order.shipping_address) : null;
-    const canRoute = order.status !== 'cancelled';
+    const hasOpenOrders = supplierOrders.some((so) => ['pending', 'sent', 'accepted'].includes(so.status));
+    const canRoute = order.status !== 'cancelled' && (unassigned.size > 0 || hasOpenOrders);
 
     render(req, res, {
       title: `Order ${order.name}`,
@@ -208,11 +237,11 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
           </div>
           <div class="stat">
             <div class="label">Supplier cost</div>
-            <div class="value">${money(cost)}</div>
+            <div class="value">${unassigned.size ? '–' : money(cost)}</div>
           </div>
           <div class="stat">
             <div class="label">Gross profit</div>
-            <div class="value">${money(order.total_price - cost)}</div>
+            <div class="value">${unassigned.size ? '–' : money(order.total_price - cost)}</div>
           </div>
           <div class="stat">
             <div class="label">Payment</div>
@@ -221,11 +250,15 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
         </div>
         <div class="card">
           <strong>Ship to:</strong> ${address
-            ? [address.name, address.address1, address.city, address.zip, address.country].filter(Boolean).join(', ')
+            ? [address.name, address.address1, address.address2, address.city, address.province, address.zip, address.country]
+                .filter(Boolean)
+                .join(', ')
             : 'no shipping address'} <br /><span class="muted"
             >Shopify order ID ${order.shopify_order_id} · ${order.email || 'no email'} · received ${shortDate(order.created_at)} UTC</span
           >
         </div>
+
+        ${askForQuotes ? quoteSection({ order, service, repo, config }) : ''}
 
         <h2>Items</h2>
         <div class="card">
@@ -244,7 +277,7 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
                   <td>${i.title}${i.variant_title ? ` – ${i.variant_title}` : ''}</td>
                   <td class="num">${i.quantity}</td>
                   <td class="num">${money(i.price)}</td>
-                  <td>${unassigned.has(i.id) ? html`<span class="badge bad">unassigned</span>` : holder.get(i.id)?.supplier_name}</td>
+                  <td>${unassigned.has(i.id) ? badge(askForQuotes ? 'not_chosen_yet' : 'unassigned') : holder.get(i.id)?.supplier_name}</td>
                 </tr>`,
             )}
           </table>
@@ -252,20 +285,33 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
 
         ${canRoute
           ? html`<div class="card row">
-              ${unassigned.size
+              ${unassigned.size && !askForQuotes
                 ? html`<form method="post" action="/admin/orders/${order.id}/route" class="inline">
                     <button>Route unassigned items automatically</button>
                   </form>`
                 : ''}
               <form method="post" action="/admin/orders/${order.id}/reroute" class="inline row">
                 <label
-                  >Send open items to
-                  <select name="supplier_id">
-                    <option value="">next best supplier (automatic)</option>
-                    ${suppliers.map((s) => html`<option value="${s.id}">${s.name}${s.active ? '' : ' (paused)'}</option>`)}
+                  >${!askForQuotes
+                    ? 'Send open items to'
+                    : hasOpenOrders
+                      ? 'Changed your mind? Take the order back and'
+                      : 'Send without a price from'}
+                  <select name="supplier_id" ${askForQuotes ? html` required` : ''}>
+                    ${!askForQuotes
+                      ? html`<option value="">next best supplier (automatic)</option>`
+                      : hasOpenOrders
+                        ? html`<option value="0">let me choose again</option>`
+                        : html`<option value="">pick a supplier</option>`}
+                    ${suppliers.map(
+                      (s) =>
+                        html`<option value="${s.id}">
+                          ${askForQuotes && hasOpenOrders ? 'send it to ' : ''}${s.name}${s.active ? '' : ' (paused)'}
+                        </option>`,
+                    )}
                   </select></label
                 >
-                <button class="secondary">Reassign</button>
+                <button class="secondary">${!askForQuotes ? 'Reassign' : hasOpenOrders ? 'Take back' : 'Send'}</button>
               </form>
             </div>`
           : ''}
@@ -351,6 +397,10 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
                   <button class="danger">Supplier declined</button>
                 </form>
                 <p class="muted">Supplier link: <code>${portal}</code></p>
+                ${so.dispatch_method === 'manual'
+                  ? html`<p class="muted">Message to send them:</p>
+                      <textarea readonly class="message">${purchaseOrderText(service.buildPurchaseOrder(so))}</textarea>`
+                  : ''}
               </details>`
             : ''}
           ${so.status === 'shipped' && !so.fulfillment_synced
@@ -365,7 +415,14 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
 
   router.post('/orders/:id/route', async (req, res) => {
     const id = Number(req.params.id);
+    const before = repo.listQuotesForOrder(id).length;
     const order = await service.processOrder(id);
+    if (askForQuotes) {
+      const asked = repo.listQuotesForOrder(id).length - before;
+      return back(res, `/admin/orders/${id}`, {
+        msg: asked ? `Asked ${asked} more supplier(s).` : 'Every supplier who can ship these products was already asked.',
+      });
+    }
     back(
       res,
       `/admin/orders/${id}`,
@@ -375,14 +432,59 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
 
   router.post('/orders/:id/reroute', async (req, res) => {
     const id = Number(req.params.id);
-    const supplierId = req.body.supplier_id ? Number(req.body.supplier_id) : undefined;
+    const supplierId = Number(req.body.supplier_id) || undefined;
     try {
       await service.rerouteOrder(id, { supplierId });
-      back(res, `/admin/orders/${id}`, { msg: 'Open items reassigned.' });
+      back(res, `/admin/orders/${id}`, {
+        msg: askForQuotes ? 'Done. See Supplier prices and Purchase orders below.' : 'Open items reassigned.',
+      });
     } catch (err) {
       back(res, `/admin/orders/${id}`, { err: err.message });
     }
   });
+
+  // Shared by the actions on one supplier's quote; QuoteErrors are shown on the order page.
+  const quoteAction = (action) => async (req, res) => {
+    const quote = repo.getQuote(Number(req.params.id));
+    if (!quote) return res.status(404).send('Price request not found');
+    const path = `/admin/orders/${quote.order_id}`;
+    try {
+      back(res, path, await action(quote, req.body || {}, repo.getSupplier(quote.supplier_id)));
+    } catch (err) {
+      if (!(err instanceof QuoteError)) throw err;
+      back(res, path, { err: err.message });
+    }
+  };
+
+  router.post(
+    '/quotes/:id/choose',
+    quoteAction(async (quote, body, supplier) => {
+      const itemIds = body.pick ? [body.item_id || []].flat().map(Number) : undefined;
+      if (itemIds?.length === 0) throw new QuoteError('Tick at least one product to buy from this supplier.');
+      const so = await service.chooseQuote(quote.id, { itemIds });
+      if (so.status === 'pending') return { err: `You chose ${supplier.name}, but sending the order failed. It is retried automatically.` };
+      if (supplier.dispatch_method === 'manual') {
+        return { msg: `You chose ${supplier.name}. Send them the order yourself: open "Update" under Purchase orders for the message.` };
+      }
+      return { msg: `You chose ${supplier.name}. The order was sent to them.` };
+    }),
+  );
+
+  router.post(
+    '/quotes/:id/answer',
+    quoteAction(async (quote, body, supplier) => {
+      await service.answerQuote(quote.id, answerFromForm(body, service.quotes.buildRequest(quote)));
+      return { msg: `Saved the answer from ${supplier.name}.` };
+    }),
+  );
+
+  router.post(
+    '/quotes/:id/ask-again',
+    quoteAction(async (quote, body, supplier) => {
+      const { last_error: error } = await service.askAgain(quote.id);
+      return error ? { err: `Asking ${supplier.name} failed: ${error}` } : { msg: `Asked ${supplier.name} again.` };
+    }),
+  );
 
   router.post('/supplier-orders/:id/update', async (req, res) => {
     const so = repo.getSupplierOrder(Number(req.params.id));
@@ -508,7 +610,7 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
                 </tr>
                 ${offers.map(
                   (o) => html`<tr${o.active ? '' : html` class="muted"`}>
-                    <td><code>${o.sku}</code></td><td><code>${o.supplier_sku || ''}</code></td><td class="num">${money(o.cost)}</td>
+                    <td><code>${o.sku}</code></td><td><code>${o.supplier_sku || ''}</code></td><td class="num">${o.cost === null ? '–' : money(o.cost)}</td>
                     <td class="num">${money(o.shipping_cost)}</td><td class="num">${o.shipping_days}</td><td class="num">${o.stock ?? '∞'}</td>
                     <td>${o.ships_to}</td><td class="muted">${shortDate(o.updated_at)}</td>
                     <td><form method="post" action="/admin/suppliers/${supplier.id}/offers/${o.id}/delete" class="inline"><button class="danger">Remove</button></form></td></tr>`,
@@ -520,7 +622,9 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
           <form method="post" action="/admin/suppliers/${supplier.id}/offers" class="row">
             <label>Store SKU<input name="sku" required /></label>
             <label>Their SKU<input name="supplier_sku" /></label>
-            <label>Cost / unit<input name="cost" inputmode="decimal" required size="8" /></label>
+            <label
+              >Cost / unit<input name="cost" inputmode="decimal" size="8" ${askForQuotes ? html`placeholder="optional"` : html`required`}
+            /></label>
             <label>Shipping / package<input name="shipping_cost" inputmode="decimal" size="8" placeholder="0" /></label>
             <label>Days to deliver<input name="shipping_days" inputmode="numeric" size="5" placeholder="7" /></label>
             <label>Stock<input name="stock" inputmode="numeric" size="6" placeholder="unknown" /></label>
@@ -552,6 +656,12 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
             <button class="secondary">Generate new key</button>
           </form>
           <ul class="muted">
+            <li><code>GET ${config.publicUrl}/api/supplier/quotes</code> – open price requests</li>
+            <li>
+              <code>POST ${config.publicUrl}/api/supplier/quotes/{id}</code> –
+              <code>{"items":[{"sku","unit_price"}], "shipping_cost", "delivery_days", "note"}</code> or
+              <code>{"declined":true, "reason"}</code>
+            </li>
             <li><code>GET ${config.publicUrl}/api/supplier/orders</code> – open purchase orders</li>
             <li>
               <code>POST ${config.publicUrl}/api/supplier/orders/{id}/status</code> –
@@ -613,14 +723,16 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
       if (!bySku.has(offer.sku)) bySku.set(offer.sku, []);
       bySku.get(offer.sku).push(offer);
     }
-    const landed = (o) => o.cost + o.shipping_cost;
+    const landed = (o) => (o.cost === null ? null : o.cost + o.shipping_cost);
+    const price = (value) => (value === null ? '–' : money(value));
     render(req, res, {
       title: 'Products',
       active: '/admin/products',
       body: html` <h1>Products</h1>
         <p class="muted">
-          Each store SKU and what every supplier charges for it (one unit, delivered). The router also weighs delivery days and reliability,
-          and prefers one package per order.
+          ${askForQuotes
+            ? 'Who can supply each product. When an order comes in, every supplier listed here who ships to that country is asked for a price. Costs are optional and only for your own reference.'
+            : 'Each store SKU and what every supplier charges for it (one unit, delivered). The router also weighs delivery days and reliability, and prefers one package per order.'}
         </p>
         <div class="card row">
           <form method="post" action="/admin/inventory/sync" class="inline">
@@ -633,7 +745,8 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
         </div>
         ${[...bySku.entries()].map(([sku, offers]) => {
           const usable = offers.filter((o) => o.active && o.supplier_active);
-          const cheapest = usable.length ? Math.min(...usable.map(landed)) : null;
+          const known = usable.map(landed).filter((value) => value !== null);
+          const cheapest = known.length ? Math.min(...known) : null;
           return html`<div class="card">
             <strong><code>${sku}</code></strong> ${usable.length ? '' : badge('needs_attention')}
             <table>
@@ -649,8 +762,8 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
               ${offers.map(
                 (o) => html`<tr${o.active && o.supplier_active ? '' : html` class="muted"`}>
                   <td><a href="/admin/suppliers/${o.supplier_id}">${o.supplier_name}</a>${o.active && o.supplier_active ? '' : ' (paused)'}</td>
-                  <td class="num">${money(o.cost)}</td><td class="num">${money(o.shipping_cost)}</td>
-                  <td class="num">${landed(o) === cheapest && o.active && o.supplier_active ? html`<strong>${money(landed(o))}</strong>` : money(landed(o))}</td>
+                  <td class="num">${price(o.cost)}</td><td class="num">${money(o.shipping_cost)}</td>
+                  <td class="num">${cheapest !== null && landed(o) === cheapest && o.active && o.supplier_active ? html`<strong>${money(landed(o))}</strong>` : price(landed(o))}</td>
                   <td class="num">${o.shipping_days}</td><td class="num">${o.stock ?? '∞'}</td><td>${o.ships_to}</td></tr>`,
               )}
             </table>

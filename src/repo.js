@@ -5,13 +5,15 @@ import { transaction } from './db.js';
 export const ACTIVE_SO_STATUSES = ['pending', 'sent', 'accepted', 'shipped'];
 // Statuses after which that supplier must not be offered the same items again.
 export const EXCLUDING_SO_STATUSES = ['rejected', 'failed', 'expired', 'rerouted'];
+// Statuses that count as "we bought from them".
+const BOUGHT_SO_STATUSES = ['sent', 'accepted', 'shipped'];
 // Statuses that count against a supplier's reliability.
-const BAD_SO_STATUSES = ['rejected', 'failed', 'expired'];
+export const BAD_SO_STATUSES = ['rejected', 'failed', 'expired'];
 // Weight of the manual rating while a supplier has little history, in "virtual orders".
 const RATING_PRIOR_WEIGHT = 5;
 
 const placeholders = (list) => list.map(() => '?').join(', ');
-const now = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
+export const now = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
 
 function newApiKey() {
   return `sup_${randomBytes(24).toString('hex')}`;
@@ -87,7 +89,7 @@ export function createRepo(db) {
         supplierId,
         offer.sku,
         offer.supplier_sku ?? null,
-        offer.cost,
+        offer.cost ?? null,
         offer.shipping_cost ?? 0,
         offer.shipping_days ?? 7,
         offer.stock ?? null,
@@ -274,6 +276,86 @@ export function createRepo(db) {
         fields,
       );
       return repo.getSupplierOrder(id);
+    },
+
+    // ---- quotes ------------------------------------------------------------
+
+    createQuote({ order_id, supplier_id, items }) {
+      return repo.transaction(() => {
+        const { lastInsertRowid } = q('INSERT INTO quotes (order_id, supplier_id) VALUES (?, ?)').run(order_id, supplier_id);
+        const id = Number(lastInsertRowid);
+        const insertItem = q('INSERT INTO quote_items (quote_id, order_item_id, supplier_sku) VALUES (?, ?, ?)');
+        for (const item of items) insertItem.run(id, item.order_item_id, item.supplier_sku);
+        return repo.getQuote(id);
+      });
+    },
+
+    getQuote(id) {
+      return q('SELECT * FROM quotes WHERE id = ?').get(id);
+    },
+
+    updateQuote(id, fields) {
+      update(
+        'quotes',
+        ['status', 'shipping_cost', 'delivery_days', 'note', 'send_attempts', 'last_error', 'requested_at', 'answered_at'],
+        id,
+        fields,
+      );
+      return repo.getQuote(id);
+    },
+
+    setQuotePrice(quoteId, orderItemId, unitPrice) {
+      q('UPDATE quote_items SET unit_price = ? WHERE quote_id = ? AND order_item_id = ?').run(unitPrice, quoteId, orderItemId);
+    },
+
+    listQuoteItems(quoteId) {
+      return q(`
+        SELECT qi.*, i.sku, i.title, i.variant_title, i.quantity FROM quote_items qi
+        JOIN order_items i ON i.id = qi.order_item_id WHERE qi.quote_id = ? ORDER BY i.id`).all(quoteId);
+    },
+
+    // Quotes of an order, each with its items.
+    listQuotesForOrder(orderId) {
+      return q(`
+        SELECT qu.*, s.name AS supplier_name, s.dispatch_method FROM quotes qu
+        JOIN suppliers s ON s.id = qu.supplier_id WHERE qu.order_id = ? ORDER BY qu.id`)
+        .all(orderId)
+        .map((quote) => ({ ...quote, items: repo.listQuoteItems(quote.id) }));
+    },
+
+    listQuotesForSupplier(supplierId, statuses) {
+      return q(`SELECT * FROM quotes WHERE supplier_id = ? AND status IN (${placeholders(statuses)}) ORDER BY id`).all(
+        supplierId,
+        ...statuses,
+      );
+    },
+
+    listQuotesByStatus(status) {
+      return q('SELECT * FROM quotes WHERE status = ? ORDER BY id').all(status);
+    },
+
+    // supplier id -> how many other orders we bought any of these SKUs from them, and when last.
+    purchaseHistory(skus, excludeOrderId = 0) {
+      if (skus.length === 0) return new Map();
+      const rows = q(`
+        SELECT so.supplier_id, COUNT(DISTINCT so.order_id) AS times, MAX(so.created_at) AS last_at
+        FROM supplier_order_items si
+        JOIN supplier_orders so ON so.id = si.supplier_order_id
+        JOIN order_items i ON i.id = si.order_item_id
+        WHERE i.sku IN (${placeholders(skus)}) AND so.status IN (${placeholders(BOUGHT_SO_STATUSES)}) AND so.order_id != ?
+        GROUP BY so.supplier_id`).all(...skus, ...BOUGHT_SO_STATUSES, excludeOrderId);
+      return new Map(rows.map((row) => [row.supplier_id, { times: row.times, lastAt: row.last_at }]));
+    },
+
+    // What we paid this supplier per unit the last time we bought the SKU, or null.
+    lastPricePaid(supplierId, sku, excludeOrderId = 0) {
+      const row = q(`
+        SELECT si.unit_cost FROM supplier_order_items si
+        JOIN supplier_orders so ON so.id = si.supplier_order_id
+        JOIN order_items i ON i.id = si.order_item_id
+        WHERE so.supplier_id = ? AND i.sku = ? AND so.status IN (${placeholders(BOUGHT_SO_STATUSES)}) AND so.order_id != ?
+        ORDER BY so.id DESC LIMIT 1`).get(supplierId, sku, ...BOUGHT_SO_STATUSES, excludeOrderId);
+      return row ? row.unit_cost : null;
     },
 
     listSupplierOrdersForOrder(orderId) {

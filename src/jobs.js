@@ -19,6 +19,8 @@ export function startJobs({ service, repo, shopify, config, logger }) {
     running = true;
     try {
       await step('route waiting orders', () => service.processWaitingOrders());
+      await step('retry price requests', () => service.retryQuoteRequests());
+      await step('close quote deadlines', () => service.closeQuoteDeadlines());
       await step('retry purchase orders', () => service.retryDispatches());
       await step('retry Shopify fulfillments', () => service.retryFulfillmentSync());
       await step('expire unanswered purchase orders', () => service.expireUnansweredSupplierOrders());

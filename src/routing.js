@@ -39,6 +39,7 @@ export function planRouting({ items, offers, suppliers, countryCode, excluded = 
         item.sku &&
         offer.sku === item.sku &&
         offer.active &&
+        offer.cost !== null &&
         supplier?.active &&
         !blocked.has(offer.supplier_id) &&
         (offer.stock === null || offer.stock === undefined || offer.stock >= item.quantity) &&
@@ -149,7 +150,9 @@ function unroutableReason(item, offers, suppliers, blocked, countryCode) {
   // Narrow down step by step so the reason names the last filter that removed everyone.
   const active = forSku.filter((o) => o.active && suppliers.get(o.supplier_id)?.active);
   if (active.length === 0) return 'all suppliers for this SKU are paused';
-  const delivering = active.filter((o) => shipsTo(o, countryCode));
+  const priced = active.filter((o) => o.cost !== null);
+  if (priced.length === 0) return `no supplier has a cost for SKU ${item.sku} in their price list`;
+  const delivering = priced.filter((o) => shipsTo(o, countryCode));
   if (delivering.length === 0) return `no supplier ships to ${countryCode || 'an unknown country'}`;
   const willing = delivering.filter((o) => !blocked.has(o.supplier_id));
   if (willing.length === 0) return 'every supplier that ships there already rejected or failed it';

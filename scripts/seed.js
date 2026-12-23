@@ -1,4 +1,4 @@
-// Adds three demo suppliers with overlapping products so you can try the router locally.
+// Adds three demo suppliers with overlapping products so you can try the platform locally.
 import { loadConfig } from '../src/config.js';
 import { openDatabase } from '../src/db.js';
 import { createRepo } from '../src/repo.js';

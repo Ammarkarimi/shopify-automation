@@ -1,137 +1,125 @@
 # Shopify Order Router
 
 Run a Shopify store **without holding inventory**. You list products in Shopify; several suppliers
-(3–4 or more) can supply each one. When a customer pays, this platform automatically picks the
-best supplier for that order, sends them a purchase order, and pushes their tracking number back
-to Shopify, which emails the customer.
+(3–4 or more) can supply each one. When a customer pays, this platform asks every supplier of that
+product for a price, shows you the **best price** next to the **supplier you usually buy from**, and
+sends the order to the one **you choose**. Their tracking number goes back to Shopify, which emails
+the customer.
 
 ```
  Customer pays in Shopify
-          │  (webhook: orders/paid)
+          │
           ▼
- ┌──────────────────────┐   picks the best supplier by landed cost, delivery time,
- │   Order Router       │   reliability, stock and destination country
- └─────────┬────────────┘
-           │  purchase order (email / API / manual)
-           ▼
-   Supplier A  B  C  D ── accepts ── ships ── tracking number
-           │                                       │
-           │ declines or doesn't answer            ▼
-           └──► next best supplier       Shopify fulfillment + customer email
+ Every supplier of that product gets a message: product, quantity, delivery address
+          │
+          ▼
+ Suppliers answer with their price, shipping cost and delivery time
+          │
+          ▼
+ You compare: best price · usual supplier · everyone else  ──►  you choose one
+          │
+          ▼
+ The chosen supplier gets the order and ships it to the customer
+          │
+          ▼
+ Tracking number ──► Shopify ──► customer
 ```
 
 ## What it does
 
-- **Routes every paid order automatically.** For each order it compares every supplier that can
-  ship it, using *delivered* cost (product + shipping), delivery days, and reliability. It keeps an
-  order in one package unless splitting across suppliers really pays off, and it skips suppliers
-  that are out of stock, don't ship to the customer's country, or are paused.
-- **Sends the purchase order to the supplier** in whatever way suits them:
-  - **Email**: a formatted order with a private link where the supplier clicks *Accept* and types the
-    tracking number. Suppliers need no account or software.
-  - **Webhook / API**: a signed JSON POST to the supplier's system; they report back via a REST API.
-  - **Manual**: for suppliers like AliExpress/Alibaba where you place the order yourself. The
-    dashboard shows exactly what to order and you paste the tracking number.
-- **Falls back automatically.** If a supplier declines, can't be reached after a few tries, or
-  doesn't accept within 48 hours (configurable), the order goes to the next best supplier and the
-  first is told to cancel.
+- **Watches Shopify for paid orders** and finds every supplier who lists the product and ships to
+  the customer's country.
+- **Asks all of them for a price at once**, in whatever way suits each supplier:
+  - **Email**: a message with a private link to a page where they type their price. Suppliers need no
+    account or software.
+  - **Webhook / API**: a signed JSON POST to the supplier's system, which answers through a REST API.
+  - **Manual**: for suppliers you reach on WhatsApp, WeChat or by phone. The order page has a
+    ready-made message to copy, and a form where you enter the price they give you.
+- **Puts the prices side by side.** *Best price* is the lowest total including shipping. *Usual
+  supplier* is whoever you bought these products from most often. You also see delivery time and what
+  you paid each supplier last time.
+- **Lets you choose.** Nothing is ordered until you click *Choose*. You can choose before everyone has
+  answered, and an order with several products can be split between suppliers.
+- **Sends the order to the chosen supplier** with the customer's full address, and takes their
+  tracking number.
 - **Closes the loop with Shopify.** When the supplier ships, the platform creates the Shopify
-  fulfillment with the tracking number, and Shopify emails your customer. Split orders get one
-  fulfillment per package. If Shopify is down, it retries.
-- **Keeps Shopify stock honest.** Shopify inventory is set to the total stock across your suppliers
-  every 30 minutes, so you stop selling when all of them run out.
-- **Handles cancellations.** Cancel in Shopify and open supplier orders are cancelled too.
-- **Learns who is reliable.** Each supplier's score starts from your 1–5 rating and shifts with real
-  results: shipped vs. declined, failed or ignored.
-- **Dashboard** for orders, profit per order, problems needing attention, suppliers and their price
-  lists (bulk CSV import), and a per-product supplier comparison.
+  fulfillment with the tracking number, and Shopify emails your customer. If Shopify is down, it retries.
+- **Tells you when it needs you.** You get an email when prices are ready to compare, when nobody can
+  supply an order, or when the chosen supplier declines or doesn't accept within 48 hours. In that
+  last case you choose again from the remaining prices.
+- **Protects your customer's details.** A price request contains the delivery address but not the
+  customer's name, phone or email. Only the supplier you choose gets the name and phone.
+- **Handles cancellations.** Cancel in Shopify and open price requests and supplier orders close too.
+- **Keeps Shopify stock honest**, if your suppliers report stock: Shopify inventory is set to the total
+  across your suppliers.
+
+Prefer no clicking at all? Set `SUPPLIER_SELECTION=auto` and the platform picks a supplier by itself
+from price lists you enter up front. See [Automatic mode](#automatic-mode).
 
 ## See it in action
 
-A walkthrough with four demo suppliers: a cheap but slow factory in China (orders by email), a fast
-US warehouse (orders through its API), an EU warehouse (email), and AliExpress as a backup you
-order from by hand. The customers and addresses are made up.
+A walkthrough with four demo suppliers. All names and addresses are made up.
 
-### 1. Add your suppliers and what they charge
+### 1. A customer orders, and every supplier is asked for a price
 
-Each supplier is added once, along with how they want to receive orders. The reliability score
-starts from your own rating and then follows what actually happens: orders shipped versus declined,
-failed or ignored.
+Sarah in Austin buys 2 mugs. All four suppliers who list that mug are asked straight away. Email
+suppliers get this:
 
-![Suppliers list](docs/screenshots/01-suppliers.png)
+![Price request email](docs/screenshots/01-price-request-email.png)
 
-Each supplier has a price list: one row per product with their cost, shipping charge, delivery
-days, stock and the countries they ship to. You can type rows in or paste a spreadsheet as CSV.
+### 2. Suppliers answer with their price
 
-![A supplier's price list](docs/screenshots/02-supplier-price-list.png)
+The link opens a page where they enter their price, shipping and delivery time.
 
-The *Products* page compares every supplier side by side for each product (the cheapest delivered
-price is in bold).
+![Supplier enters a price](docs/screenshots/02-supplier-enters-price.png)
 
-![Suppliers compared per product](docs/screenshots/03-compare-suppliers.png)
+### 3. Prices come in on the order page
 
-### 2. A customer pays and the order is routed automatically
+![Waiting for the remaining prices](docs/screenshots/03-waiting-for-prices.png)
 
-Jordan in Portland orders 2 mugs and a phone case. Within a second the router compares the options
-and picks **US Express Fulfillment**. It costs more than the factory in China but delivers in
-3 days instead of 14, and it can ship both items in one package. The purchase order goes straight
-into the supplier's system. The *History* section records why that supplier was chosen.
+One of the suppliers only uses WhatsApp. For them, you copy the message from the order page, and type
+in the price they reply with. (Or they can open the link in the message and enter it themselves.)
 
-![An order right after routing](docs/screenshots/04-order-routed.png)
+![Message to copy into WhatsApp](docs/screenshots/04-whatsapp-message.png)
 
-### 3. The supplier gets the order
+### 4. You compare and choose
 
-Sam in Berlin orders a mug and a cap, so the order goes to **EuroDrop**, which ships from inside
-the EU. Email suppliers receive a message like this, with only the details they need (no customer
-email, no prices your customer paid):
+When everyone has answered, or after 24 hours, you get an email with the result:
 
-![The email a supplier receives](docs/screenshots/05-supplier-email.png)
+![Email: choose a supplier](docs/screenshots/05-choose-email.png)
 
-The link opens a page where the supplier accepts the order, adds the tracking number, or declines.
-They don't need an account.
+On the order page, the best price and your usual supplier are at the top, with everyone else below:
 
-![The supplier's order page](docs/screenshots/06-supplier-portal.png)
+![Best price and usual supplier side by side](docs/screenshots/06-compare-and-choose.png)
 
-It also works on a phone:
+### 5. The chosen supplier gets the order
 
-<img src="docs/screenshots/13-supplier-portal-phone.png" alt="Supplier page on a phone" width="300">
+Only now does a supplier see who the customer is.
 
-### 4. A supplier says no, so the next one gets it
+![Order email to the chosen supplier](docs/screenshots/08-order-email.png)
 
-EuroDrop has run out and declines the order with a reason:
+The others see on their page that the order went to someone else.
 
-![The supplier declines](docs/screenshots/07-supplier-declined.png)
+![What the other suppliers see](docs/screenshots/09-other-supplier-sees.png)
 
-Nobody has to do anything. The order immediately goes to the next best supplier, here AliExpress,
-which you order from by hand. The order page shows what to buy and where to send it.
+### 6. They ship it, and the customer gets tracking
 
-![The order after it was rerouted](docs/screenshots/08-order-rerouted.png)
+![Supplier adds tracking](docs/screenshots/10-supplier-adds-tracking.png)
 
-### 5. The supplier ships and the customer gets tracking
+The tracking number goes to Shopify, which emails Sarah. The order page keeps the whole story.
 
-Back to Jordan's order. US Express Fulfillment ships it and enters the tracking number (suppliers
-with their own system send it through the API instead):
+![Finished order](docs/screenshots/11-shipped.png)
 
-![The supplier adds tracking](docs/screenshots/09-supplier-adds-tracking.png)
+### Orders with several products
 
-The platform creates the fulfillment in Shopify with that tracking number, and Shopify emails
-Jordan the tracking link. The order is now **fulfilled**.
+Suppliers can quote for only some of the products. *Best price* always compares complete offers;
+*lowest* marks the cheapest price per product. Untick a product to buy it from someone else.
 
-![A fulfilled order](docs/screenshots/10-order-fulfilled.png)
+![Several products](docs/screenshots/12-several-products.png)
 
-### 6. When no supplier can take an order, you're told
+### The dashboard
 
-Alex in Bristol orders 3 T-shirts, but every supplier is out of stock. The order is flagged
-**needs attention** and you get an email. You can route it again once stock is back, or send it to
-a supplier of your choice.
-
-![An order that needs attention](docs/screenshots/11-needs-attention.png)
-
-### 7. The dashboard
-
-Revenue, what suppliers charged you, gross profit, and anything waiting on you.
-
-![Dashboard](docs/screenshots/12-dashboard.png)
+![Dashboard](docs/screenshots/07-dashboard.png)
 
 ## Quick start (local demo, 2 minutes)
 
@@ -148,8 +136,8 @@ npm run simulate-order -- MUG-BLK:2 CAP-RED --country=US    # in another termina
 npm run simulate-order -- MUG-BLK --country=DE
 ```
 
-Open the dashboard to see which supplier each order went to and why. Then try the supplier link on
-an order, or mark a supplier as declined to watch the order reroute.
+Open the order on the dashboard. The demo suppliers are "manual", so under each one click *Enter price*
+(or open the link in *Message* to see the page a supplier gets), then choose one.
 
 ## Going live with your store
 
@@ -193,15 +181,15 @@ Shopify admin → *Settings → Apps → Develop apps*), signed in as the store 
 
 ### 3. Set up products in Shopify
 
-- Give **every variant a SKU**, the key that links a Shopify product to supplier price lists.
+- Give **every variant a SKU**, the key that links a Shopify product to the suppliers who have it.
 - Turn on *Track quantity* so the stock sync can mark products sold out when no supplier has stock.
 - Keep shipping rates and processing times in Shopify realistic for your slowest likely supplier.
 
 ### 4. Add your suppliers
 
-In the dashboard → *Suppliers*: add each supplier, choose how they receive orders, then add their
-price list. Use one row per SKU (cost, shipping per package, delivery days, stock, countries they
-ship to), either through the form or by pasting CSV:
+In the dashboard → *Suppliers*: add each supplier, choose how they receive messages, then add the
+products they can supply. Only the SKU is required, since they quote a price for each order. Use the
+form or paste CSV:
 
 ```csv
 sku,supplier_sku,cost,shipping_cost,shipping_days,stock,ships_to
@@ -209,17 +197,35 @@ MUG-BLK,A-1001,4.20,3.50,8,250,"US CA"
 TEE-WHT-M,T-778,6.10,3.00,12,,*
 ```
 
-`stock` empty = unknown/unlimited. `ships_to` = `*` (everywhere) or two-letter country codes.
+`supplier_sku` = the supplier's own product code. `stock` empty = unknown/unlimited. `ships_to` = `*`
+(everywhere) or two-letter country codes. `cost`, `shipping_cost` and `shipping_days` are only used in
+[automatic mode](#automatic-mode).
 
 ### 5. Email (recommended)
 
 Set `SMTP_URL` (any provider: Gmail/Google Workspace app password, Postmark, SendGrid, Mailgun,
-Amazon SES…) and `EMAIL_FROM`. This lets email suppliers receive orders and sends you alerts at
-`ADMIN_EMAIL` when an order needs a human.
+Amazon SES…) and `EMAIL_FROM`. This lets you reach suppliers by email, and lets the platform email you
+at `ADMIN_EMAIL` when prices are ready to compare or an order has a problem.
 
-## How the supplier is chosen
+## How prices are compared
 
-For each order the router builds candidate plans:
+- **Best price**: the lowest total (price × quantity + shipping) among suppliers who quoted for *every*
+  product that still needs a supplier. If two are equal, the faster one.
+- **Usual supplier**: whoever you bought these products from in the most orders; if equal, the most
+  recent. Purchases count from the moment an order is sent through this platform, so this starts
+  empty and fills in as you use it.
+- Suppliers are asked for prices in the currency of the Shopify order.
+- After `QUOTE_DEADLINE_HOURS` (default 24) silent suppliers no longer hold up the order. A late answer
+  is still accepted until you have chosen.
+- Suppliers can correct their price until you choose.
+
+## Automatic mode
+
+With `SUPPLIER_SELECTION=auto` nobody is asked for a price. The platform picks a supplier from the
+costs, shipping charges and delivery days in your price lists, sends the order, and moves it to the next
+best supplier if the first one declines or doesn't respond. Products without a cost are skipped.
+
+For each order it builds candidate plans:
 
 - one plan per supplier that can ship **every** item, and
 - one **mixed** plan taking the best supplier for each item separately.
@@ -246,15 +252,17 @@ supplier by hand.
 
 | Order | Meaning |
 | --- | --- |
-| received | stored; waiting for payment (or about to be routed) |
+| received | stored; waiting for payment (or about to be processed) |
+| awaiting quotes | suppliers were asked; not everyone has answered yet |
+| choose supplier | prices are in; waiting for you |
 | processing | every item is with a supplier |
 | partially fulfilled | some packages shipped |
 | fulfilled | everything shipped and tracking sent to Shopify |
-| needs attention | at least one item has no supplier; see the order history |
+| needs attention | nobody can supply at least one item; see the order history |
 | cancelled | cancelled in Shopify |
 
 Purchase orders: `pending` (not delivered yet, being retried) → `sent` → `accepted` → `shipped`;
-or `rejected` / `failed` / `expired` / `rerouted` (moved to another supplier) / `cancelled`.
+or `rejected` / `failed` / `expired` / `rerouted` (taken back by you) / `cancelled`.
 
 ## Supplier API
 
@@ -263,22 +271,26 @@ the supplier's dashboard page).
 
 | Method | Path | Body |
 | --- | --- | --- |
+| GET | `/api/supplier/quotes` | — price requests you can still answer |
+| GET | `/api/supplier/quotes/{id}` | — |
+| POST | `/api/supplier/quotes/{id}` | `{"items": [{"sku": "...", "unit_price": 3.6}], "shipping_cost": 3.5, "delivery_days": 6, "note": "..."}` or `{"declined": true, "reason": "..."}` (leave out items you can't supply; `sku` may be your SKU or theirs) |
 | GET | `/api/supplier/orders` | — open purchase orders (`?status=all` for history) |
 | GET | `/api/supplier/orders/{id}` | — |
 | POST | `/api/supplier/orders/{id}/status` | `{"status": "accepted" \| "rejected" \| "shipped", "tracking_number", "tracking_company", "tracking_url", "reason"}` |
 | PUT | `/api/supplier/inventory` | `{"items": [{"sku": "...", "stock": 12, "cost": 4.5, "shipping_cost": 2, "shipping_days": 6, "active": true}]}` (fields you omit stay unchanged; `sku` may be your SKU or theirs) |
 
-Webhook suppliers receive `POST` requests with header `X-Event: purchase_order.created` or
-`purchase_order.cancelled` and `X-Signature-SHA256`, the hex HMAC-SHA256 of the raw body keyed with
-their API key. Body: `{"event": "...", "data": {purchase order}}`, including `ship_to`, `items`
-(with their own SKU), agreed costs and `status_api_url`.
+Webhook suppliers receive `POST` requests with header `X-Event: quote_request.created`,
+`purchase_order.created` or `purchase_order.cancelled`, and `X-Signature-SHA256`, the hex HMAC-SHA256 of the raw body keyed with
+their API key. Body: `{"event": "...", "data": {...}}`. A price request has `items` (with their own SKU
+and quantity), `deliver_to`, `currency`, `reply_by` and `quote_api_url`; a purchase order has `ship_to`,
+`items`, agreed costs and `status_api_url`.
 
 ## Operations
 
 - `GET /health` for uptime checks.
-- A background job runs every minute: it routes orders whose webhook processing was interrupted,
-  retries failed supplier deliveries, retries Shopify fulfillments, expires unanswered purchase orders,
-  and syncs stock.
+- A background job runs every minute: it picks up orders whose webhook processing was interrupted,
+  retries messages that could not be delivered, closes price requests past their deadline, retries
+  Shopify fulfillments, expires unanswered purchase orders, and syncs stock.
 - Duplicate Shopify webhook deliveries are ignored; webhooks are verified by HMAC signature.
 - The dashboard uses HTTP basic auth (`ADMIN_USER` / `ADMIN_PASSWORD`). Always serve it over HTTPS.
 - Run **one instance** of the server; the database is a local SQLite file.
@@ -294,10 +306,11 @@ npm run dev       # restart on file changes
 
 ```
 src/
-  routing.js          supplier selection (pure function)
-  orders.js           order pipeline: route → dispatch → accept/decline → ship → Shopify
+  orders.js           order pipeline: ask for prices → choose → dispatch → accept/decline → ship → Shopify
+  quotes.js           price requests, answers and the comparison
+  routing.js          automatic supplier selection (SUPPLIER_SELECTION=auto)
   shopify/            Admin GraphQL client, webhook verification and parsing
-  dispatch/           email / webhook / manual purchase-order delivery
+  dispatch/           email / webhook / manual delivery of price requests and orders
   inventory.js        supplier stock → Shopify inventory
   jobs.js             background retries and timeouts
   web/                admin dashboard, supplier portal, supplier API

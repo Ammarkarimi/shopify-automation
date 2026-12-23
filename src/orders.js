@@ -1,18 +1,20 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { QuoteError, createQuoteDesk } from './quotes.js';
 import { planRouting } from './routing.js';
-import { ACTIVE_SO_STATUSES } from './repo.js';
+import { ACTIVE_SO_STATUSES, now } from './repo.js';
 import { parseShopifyOrder } from './shopify/webhooks.js';
 
 const OPEN_SO_STATUSES = ['pending', 'sent', 'accepted'];
-const sqlNow = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
 
 /**
  * The order pipeline:
- *   Shopify order -> route to best supplier(s) -> send purchase orders ->
- *   supplier accepts / rejects (-> reroute) -> supplier ships -> tracking pushed to Shopify.
+ *   Shopify order -> ask suppliers for prices -> a person chooses one -> send the purchase order ->
+ *   supplier accepts / rejects (-> choose again) -> supplier ships -> tracking pushed to Shopify.
+ * With SUPPLIER_SELECTION=auto the first two steps are replaced by the routing engine (routing.js).
  */
 export function createOrderService({ repo, shopify, dispatcher, mailer, config, logger }) {
   const inFlight = new Map();
+  const askForQuotes = config.supplierSelection === 'quotes';
 
   function event(orderId, message, { level = 'info', supplierOrderId = null } = {}) {
     repo.addEvent({ order_id: orderId, supplier_order_id: supplierOrderId, level, message });
@@ -29,8 +31,8 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
     }
   }
 
-  function portalToken(supplierOrderId) {
-    return createHmac('sha256', config.appSecret).update(`supplier-order:${supplierOrderId}`).digest('hex').slice(0, 40);
+  function portalToken(id, kind = 'supplier-order') {
+    return createHmac('sha256', config.appSecret).update(`${kind}:${id}`).digest('hex').slice(0, 40);
   }
 
   function shouldProcess(order) {
@@ -38,10 +40,28 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
     return config.orders.processUnpaid || order.financial_status === 'paid';
   }
 
+  function buildShipTo(order) {
+    const address = order.shipping_address ? JSON.parse(order.shipping_address) : {};
+    return {
+      name: address.name || [address.first_name, address.last_name].filter(Boolean).join(' '),
+      company: address.company || null,
+      address1: address.address1 || null,
+      address2: address.address2 || null,
+      city: address.city || null,
+      province: address.province || null,
+      province_code: address.province_code || null,
+      zip: address.zip || null,
+      country: address.country || null,
+      country_code: address.country_code || null,
+      phone: address.phone || null,
+    };
+  }
+
+  const quoteDesk = createQuoteDesk({ repo, dispatcher, config, event, buildShipTo, portalToken });
+
   function buildPurchaseOrder(supplierOrder) {
     const order = repo.getOrder(supplierOrder.order_id);
     const supplier = repo.getSupplier(supplierOrder.supplier_id);
-    const address = order.shipping_address ? JSON.parse(order.shipping_address) : {};
     const items = repo.listSupplierOrderItems(supplierOrder.id);
     return {
       id: supplierOrder.id,
@@ -49,19 +69,7 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
       order_name: order.name,
       created_at: supplierOrder.created_at,
       supplier: { id: supplier.id, name: supplier.name },
-      ship_to: {
-        name: address.name || [address.first_name, address.last_name].filter(Boolean).join(' '),
-        company: address.company || null,
-        address1: address.address1 || null,
-        address2: address.address2 || null,
-        city: address.city || null,
-        province: address.province || null,
-        province_code: address.province_code || null,
-        zip: address.zip || null,
-        country: address.country || null,
-        country_code: address.country_code || null,
-        phone: address.phone || null,
-      },
+      ship_to: buildShipTo(order),
       items: items.map((i) => ({
         sku: i.sku,
         supplier_sku: i.supplier_sku || i.sku,
@@ -87,12 +95,35 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
     const unassigned = repo.unassignedItems(orderId);
     const supplierOrders = repo.listSupplierOrdersForOrder(orderId).filter((so) => ACTIVE_SO_STATUSES.includes(so.status));
     let status;
-    if (items.length === 0 || unassigned.length > 0) status = 'needs_attention';
+    if (items.length === 0) status = 'needs_attention';
+    else if (unassigned.length > 0) status = askForQuotes ? quoteDesk.status(orderId) : 'needs_attention';
     else if (supplierOrders.every((so) => so.status === 'shipped')) status = 'fulfilled';
     else if (supplierOrders.some((so) => so.status === 'shipped')) status = 'partially_fulfilled';
     else status = 'processing';
     if (status !== order.status) repo.setOrderStatus(orderId, status);
     return repo.getOrder(orderId);
+  }
+
+  // Refresh the status and tell the admin when the order starts waiting for them.
+  async function settle(orderId) {
+    const before = repo.getOrder(orderId).status;
+    const order = refreshOrderStatus(orderId);
+    if (!askForQuotes || order.status === before) return order;
+    const url = `${config.publicUrl}/admin/orders/${orderId}`;
+    if (order.status === 'choose_supplier') {
+      event(orderId, 'Prices are in. Choose a supplier.');
+      await alertAdmin(
+        `Choose a supplier for order ${order.name}`,
+        `Prices for order ${order.name}:\n\n${quoteDesk.summary(orderId)}\n\nCompare and choose: ${url}`,
+      );
+    } else if (order.status === 'needs_attention') {
+      event(orderId, 'No supplier has offered a price for at least one product.', { level: 'warn' });
+      await alertAdmin(
+        `Order ${order.name} needs attention`,
+        `No supplier has offered a price for at least one product of order ${order.name}.\n\nOpen ${url} to see who was asked, ask again, or assign a supplier.`,
+      );
+    }
+    return order;
   }
 
   // Callers must hold the order lock (see withOrderLock); the same goes for every helper below.
@@ -102,6 +133,11 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
 
     const items = repo.unassignedItems(orderId);
     if (items.length === 0) return refreshOrderStatus(orderId);
+
+    if (askForQuotes && !forceSupplierId) {
+      await quoteDesk.requestQuotes(orderId);
+      return settle(orderId);
+    }
 
     const supplierRows = repo.listSuppliers();
     const suppliers = new Map(supplierRows.map((s) => [s.id, s]));
@@ -113,14 +149,22 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
       const supplier = suppliers.get(forceSupplierId);
       if (!supplier) throw new Error(`Supplier ${forceSupplierId} not found.`);
       suppliers.set(forceSupplierId, { ...supplier, active: 1 });
+      const quotes = repo.listQuotesForOrder(orderId).filter((quote) => quote.supplier_id === forceSupplierId && quote.status === 'quoted');
       offers = items.map((item) => {
         const offer = offers.find((o) => o.supplier_id === forceSupplierId && o.sku === item.sku);
+        // What they quoted for this order beats the price list.
+        const quote = quotes.find((qu) => qu.items.some((line) => line.order_item_id === item.id && line.unit_price !== null));
         return {
           supplier_sku: null,
-          cost: 0,
           shipping_cost: 0,
           shipping_days: 0,
           ...offer,
+          cost: offer?.cost ?? 0,
+          ...(quote && {
+            cost: quote.items.find((line) => line.order_item_id === item.id).unit_price,
+            shipping_cost: quote.shipping_cost || 0,
+            shipping_days: quote.delivery_days ?? 0,
+          }),
           supplier_id: forceSupplierId,
           sku: item.sku,
           active: 1,
@@ -182,7 +226,7 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
     const attempts = supplierOrder.dispatch_attempts + 1;
     try {
       await dispatcher.sendPurchaseOrder(supplier, buildPurchaseOrder(supplierOrder));
-      repo.updateSupplierOrder(supplierOrderId, { status: 'sent', sent_at: sqlNow(), dispatch_attempts: attempts, last_error: null });
+      repo.updateSupplierOrder(supplierOrderId, { status: 'sent', sent_at: now(), dispatch_attempts: attempts, last_error: null });
       const how = { email: `emailed to ${supplier.email}`, webhook: 'sent to supplier API', manual: 'ready for you to place manually' };
       event(supplierOrder.order_id, `Purchase order #${supplierOrderId} ${how[supplier.dispatch_method]} (${supplier.name}).`, {
         supplierOrderId,
@@ -210,7 +254,8 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
     const supplierOrder = repo.getSupplierOrder(supplierOrderId);
     const supplier = repo.getSupplier(supplierOrder.supplier_id);
     repo.updateSupplierOrder(supplierOrderId, { status, status_reason: reason });
-    event(supplierOrder.order_id, `Purchase order #${supplierOrderId} (${supplier.name}) ${status}: ${reason}. Rerouting.`, {
+    const next = askForQuotes ? 'Choose another supplier.' : 'Rerouting.';
+    event(supplierOrder.order_id, `Purchase order #${supplierOrderId} (${supplier.name}) ${status}: ${reason}. ${next}`, {
       level: 'warn',
       supplierOrderId,
     });
@@ -280,8 +325,8 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
   const service = {
     portalToken,
 
-    verifyPortalToken(supplierOrderId, token) {
-      const expected = Buffer.from(portalToken(supplierOrderId));
+    verifyPortalToken(id, token, kind) {
+      const expected = Buffer.from(portalToken(id, kind));
       const given = Buffer.from(String(token || ''));
       return given.length === expected.length && timingSafeEqual(given, expected);
     },
@@ -319,6 +364,44 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
       });
     },
 
+    // ---- quotes --------------------------------------------------------------
+
+    quotes: {
+      comparison: quoteDesk.comparison,
+      outcome: quoteDesk.outcome,
+      isWaiting: quoteDesk.isWaiting,
+      buildRequest: quoteDesk.buildQuoteRequest,
+    },
+
+    // Takes no order lock: a supplier's system may answer while our request to it, sent under the
+    // lock, is still open. Recording an answer is a single synchronous step, so that is safe.
+    async answerQuote(quoteId, answer) {
+      quoteDesk.answer(quoteId, answer);
+      await settle(repo.getQuote(quoteId).order_id);
+      return repo.getQuote(quoteId);
+    },
+
+    // Send the purchase order to the supplier picked on the dashboard.
+    chooseQuote(quoteId, { itemIds } = {}) {
+      const { order_id: orderId } = repo.getQuote(quoteId);
+      return withOrderLock(orderId, async () => {
+        if (!shouldProcess(repo.getOrder(orderId))) throw new QuoteError('This order is cancelled or not paid.');
+        const supplierOrder = quoteDesk.choose(orderId, quoteId, itemIds);
+        await dispatch(supplierOrder.id);
+        await settle(orderId);
+        return repo.getSupplierOrder(supplierOrder.id);
+      });
+    },
+
+    askAgain(quoteId) {
+      const { order_id: orderId } = repo.getQuote(quoteId);
+      return withOrderLock(orderId, async () => {
+        await quoteDesk.askAgain(quoteId);
+        await settle(orderId);
+        return repo.getQuote(quoteId);
+      });
+    },
+
     async cancelShopifyOrder(payload) {
       const existing = repo.getOrderByShopifyId(payload.id);
       if (!existing) return null;
@@ -348,6 +431,22 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
       for (const so of repo.listSupplierOrdersByStatus('pending')) await withOrderLock(so.order_id, () => dispatch(so.id));
     },
 
+    async retryQuoteRequests() {
+      for (const quote of repo.listQuotesByStatus('pending')) {
+        await withOrderLock(quote.order_id, async () => {
+          await quoteDesk.send(quote.id);
+          await settle(quote.order_id);
+        });
+      }
+    },
+
+    // Orders whose remaining suppliers ran out of time move on to "choose a supplier".
+    async closeQuoteDeadlines() {
+      for (const order of repo.listOrders({ status: 'awaiting_quotes', limit: 10_000 })) {
+        await withOrderLock(order.id, () => settle(order.id));
+      }
+    },
+
     async retryFulfillmentSync() {
       for (const so of repo.unsyncedFulfillments()) await service.syncFulfillment(so.id);
     },
@@ -371,6 +470,9 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
     if (order.status === 'cancelled') return order;
     repo.setOrderStatus(order.id, 'cancelled');
     event(order.id, `Order cancelled in Shopify${cancelReason ? ` (${cancelReason})` : ''}.`, { level: 'warn' });
+    for (const quote of repo.listQuotesForOrder(order.id)) {
+      if (['pending', 'requested'].includes(quote.status)) repo.updateQuote(quote.id, { status: 'cancelled' });
+    }
     for (const so of repo.listSupplierOrdersForOrder(order.id)) {
       if (OPEN_SO_STATUSES.includes(so.status)) {
         repo.updateSupplierOrder(so.id, { status: 'cancelled', status_reason: 'customer order cancelled' });
@@ -395,7 +497,7 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
     if (update.status === 'accepted') {
       if (!['sent', 'pending'].includes(current.status))
         throw new UpdateError(`Purchase order is ${current.status}; it can no longer be accepted.`);
-      repo.updateSupplierOrder(id, { status: 'accepted', accepted_at: sqlNow() });
+      repo.updateSupplierOrder(id, { status: 'accepted', accepted_at: now() });
       event(orderId, `${supplier.name} accepted purchase order #${id}.`, { supplierOrderId: id });
       refreshOrderStatus(orderId);
       return repo.getSupplierOrder(id);
@@ -414,7 +516,7 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
       }
       repo.updateSupplierOrder(id, {
         status: 'shipped',
-        shipped_at: current.shipped_at || sqlNow(),
+        shipped_at: current.shipped_at || now(),
         tracking_number: update.tracking_number || null,
         tracking_company: update.tracking_company || null,
         tracking_url: update.tracking_url || null,

@@ -3,7 +3,7 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 // Each entry runs once, in order. Append new migrations; never edit old ones.
-const MIGRATIONS = [
+export const MIGRATIONS = [
   `
   CREATE TABLE suppliers (
     id INTEGER PRIMARY KEY,
@@ -122,6 +122,56 @@ const MIGRATIONS = [
     synced_at TEXT
   );
   `,
+  `
+  -- Suppliers now quote per order, so a price list entry no longer needs a cost.
+  CREATE TABLE supplier_products_new (
+    id INTEGER PRIMARY KEY,
+    supplier_id INTEGER NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
+    sku TEXT NOT NULL,
+    supplier_sku TEXT,
+    cost REAL CHECK (cost >= 0),
+    shipping_cost REAL NOT NULL DEFAULT 0 CHECK (shipping_cost >= 0),
+    shipping_days INTEGER NOT NULL DEFAULT 7 CHECK (shipping_days >= 0),
+    stock INTEGER,
+    ships_to TEXT NOT NULL DEFAULT '*',
+    active INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (supplier_id, sku)
+  );
+  INSERT INTO supplier_products_new
+    SELECT id, supplier_id, sku, supplier_sku, cost, shipping_cost, shipping_days, stock, ships_to, active, updated_at
+    FROM supplier_products;
+  DROP TABLE supplier_products;
+  ALTER TABLE supplier_products_new RENAME TO supplier_products;
+  CREATE INDEX supplier_products_sku ON supplier_products (sku);
+
+  -- A price request sent to one supplier for the items of an order they can supply, and their answer.
+  CREATE TABLE quotes (
+    id INTEGER PRIMARY KEY,
+    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+    status TEXT NOT NULL DEFAULT 'pending',
+    shipping_cost REAL,
+    delivery_days INTEGER,
+    note TEXT,
+    send_attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    requested_at TEXT,
+    answered_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX quotes_order ON quotes (order_id);
+  CREATE INDEX quotes_status ON quotes (status);
+
+  -- unit_price stays NULL for items the supplier did not quote.
+  CREATE TABLE quote_items (
+    quote_id INTEGER NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+    order_item_id INTEGER NOT NULL REFERENCES order_items(id) ON DELETE CASCADE,
+    supplier_sku TEXT,
+    unit_price REAL,
+    PRIMARY KEY (quote_id, order_item_id)
+  );
+  `,
 ];
 
 export function openDatabase(path) {
@@ -132,7 +182,7 @@ export function openDatabase(path) {
   return db;
 }
 
-function migrate(db) {
+export function migrate(db) {
   const { user_version: current } = db.prepare('PRAGMA user_version').get();
   for (let version = current; version < MIGRATIONS.length; version++) {
     transaction(db, () => {
