@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, test } from 'node:test';
 import { quoteRequestText } from '../src/dispatch/index.js';
 import { MIGRATIONS, migrate } from '../src/db.js';
 import { compareQuotes } from '../src/quotes.js';
-import { ADMIN_AUTH, eventually, listen, makeHarness, postWebhook, shopifyOrder } from './helpers.js';
+import { eventually, listen, makeHarness, shopifyOrder } from './helpers.js';
 
 const form = (fields) => new URLSearchParams(fields);
 
@@ -30,7 +30,7 @@ describe('asking suppliers for prices', () => {
 
   async function newOrder(options = {}) {
     const payload = shopifyOrder({ lines: [['MUG', 2]], ...options });
-    assert.equal((await postWebhook(server.base, payload)).status, 200);
+    assert.equal((await h.postWebhook(server.base, payload)).status, 200);
     return eventually(() => {
       const order = h.repo.getOrderByShopifyId(String(payload.id));
       assert.notEqual(order.status, 'received');
@@ -49,8 +49,8 @@ describe('asking suppliers for prices', () => {
   }
 
   const adminPost = (path, fields = {}) =>
-    fetch(`${server.base}${path}`, { method: 'POST', headers: { Authorization: ADMIN_AUTH }, body: form(fields), redirect: 'manual' });
-  const adminPage = async (path) => (await fetch(`${server.base}${path}`, { headers: { Authorization: ADMIN_AUTH } })).text();
+    fetch(`${server.base}${path}`, { method: 'POST', headers: h.login, body: form(fields), redirect: 'manual' });
+  const adminPage = async (path) => (await fetch(`${server.base}${path}`, { headers: h.login })).text();
 
   async function buyFrom(supplier, unitPrice) {
     const order = await newOrder();
@@ -130,7 +130,7 @@ describe('asking suppliers for prices', () => {
 
     const portal = async (supplier) => {
       const { id } = quoteOf(order, supplier);
-      return (await fetch(`${server.base}/supplier/quotes/${id}?token=${h.service.portalToken(id, 'quote')}`)).text();
+      return (await fetch(`${server.base}${h.store}/supplier/quotes/${id}?token=${h.service.portalToken(id, 'quote')}`)).text();
     };
     assert.match(await portal(carlos), /You got this order/);
     const lost = await portal(bella);
@@ -165,14 +165,14 @@ describe('asking suppliers for prices', () => {
     const { id } = quoteOf(order, bella);
     const other = quoteOf(order, ali);
     for (const token of ['', 'x', h.service.portalToken(other.id, 'quote'), h.service.portalToken(id)]) {
-      assert.equal((await fetch(`${server.base}/supplier/quotes/${id}?token=${token}`)).status, 404);
+      assert.equal((await fetch(`${server.base}${h.store}/supplier/quotes/${id}?token=${token}`)).status, 404);
     }
   });
 
   test('suppliers with their own system answer through the API', async () => {
     const order = await newOrder();
     const call = (path, supplier, body) =>
-      fetch(`${server.base}/api/supplier${path}`, {
+      fetch(`${server.base}${h.store}/api/supplier${path}`, {
         method: body ? 'POST' : 'GET',
         headers: { Authorization: `Bearer ${supplier.api_key}`, 'Content-Type': 'application/json' },
         body: body && JSON.stringify(body),
@@ -332,13 +332,13 @@ describe('asking suppliers for prices', () => {
     await h.service.cancelShopifyOrder({ id: order.shopify_order_id });
     const { id } = quoteOf(order, bella);
     await assert.rejects(quote(order, bella, 3), /closed/);
-    const page = await (await fetch(`${server.base}/supplier/quotes/${id}?token=${h.service.portalToken(id, 'quote')}`)).text();
+    const page = await (await fetch(`${server.base}${h.store}/supplier/quotes/${id}?token=${h.service.portalToken(id, 'quote')}`)).text();
     assert.match(page, /no longer need a price/);
   });
 
   test('unpaid orders are not sent to suppliers', async () => {
     const payload = shopifyOrder({ lines: [['MUG', 1]], financial_status: 'pending' });
-    await postWebhook(server.base, payload, { topic: 'orders/create' });
+    await h.postWebhook(server.base, payload, { topic: 'orders/create' });
     const order = h.repo.getOrderByShopifyId(String(payload.id));
     assert.equal(h.asked.length, 0);
     assert.match(await adminPage(`/admin/orders/${order.id}`), /as soon as Shopify marks this order as paid/);
@@ -353,7 +353,7 @@ describe('asking suppliers for prices', () => {
       '/admin/products',
       `/admin/suppliers/${ali.id}`,
     ]) {
-      const res = await fetch(`${server.base}${path}`, { headers: { Authorization: ADMIN_AUTH } });
+      const res = await fetch(`${server.base}${path}`, { headers: h.login });
       assert.equal(res.status, 200, path);
       assert.doesNotMatch(await res.text(), /NaN|undefined|\[object/, path);
     }

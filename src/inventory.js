@@ -15,7 +15,7 @@ export function availableBySku(offers, { unknownStockQuantity }) {
 export async function syncInventoryToShopify({ repo, shopify, config, logger }) {
   const { locationId } = config.shopify;
   if (!shopify.configured || !locationId) {
-    return { skipped: 'Set SHOPIFY_SHOP, SHOPIFY_ADMIN_TOKEN and SHOPIFY_LOCATION_ID to sync inventory.' };
+    return { skipped: 'Connect your Shopify store and choose a location for stock updates in Settings first.' };
   }
   const totals = availableBySku(repo.listAllOffers(), config.inventory);
   const changes = [];

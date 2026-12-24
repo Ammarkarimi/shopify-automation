@@ -1,15 +1,27 @@
-// Adds three demo suppliers with overlapping products so you can try the platform locally.
+// Creates a demo account with three suppliers so you can try the platform on your own computer.
+// Usage: npm run seed [-- --email=demo@example.com]
+import { randomBytes } from 'node:crypto';
 import { loadConfig } from '../src/config.js';
-import { openDatabase } from '../src/db.js';
-import { createRepo } from '../src/repo.js';
+import { hashPassword } from '../src/passwords.js';
+import { openPlatform } from './open.js';
 
 const config = loadConfig();
-const repo = createRepo(openDatabase(config.databasePath));
+const { accounts, tenants } = openPlatform(config);
+const email = process.argv.find((arg) => arg.startsWith('--email='))?.slice('--email='.length) || 'demo@example.com';
 
-if (repo.listSuppliers().length > 0) {
-  console.log('Suppliers already exist; not seeding.');
+if (accounts.byEmail(email)) {
+  console.log(`${email} already has an account; nothing was changed.`);
   process.exit(0);
 }
+const password = randomBytes(9).toString('base64url');
+const account = accounts.create({ storeName: 'Demo Store', email, passwordHash: await hashPassword(password), confirmed: true });
+// Not a real store: simulate-order.js signs its orders with this secret, and nothing is sent to Shopify.
+accounts.saveShopify(account.id, {
+  shop: `demo-${account.key}.myshopify.com`,
+  method: 'demo',
+  credentials: { clientSecret: randomBytes(24).toString('hex') },
+});
+const { repo } = tenants.get(account.id);
 
 const suppliers = [
   {
@@ -41,4 +53,10 @@ for (const { supplier, offers } of suppliers) {
   for (const offer of offers) repo.upsertOffer(created.id, offer);
   console.log(`Added ${created.name} with ${offers.length} product(s).`);
 }
-console.log('Done. Demo suppliers use the "manual" method; switch them to WhatsApp or email on their dashboard page.');
+tenants.close();
+console.log(`
+Log in at ${config.publicUrl}/login
+  Email:    ${email}
+  Password: ${password}
+
+The demo suppliers use the "manual" method; switch them to WhatsApp or email on their page.`);

@@ -169,7 +169,10 @@ export function createRepo(db) {
       return repo.transaction(() => {
         const existing = repo.getOrderByShopifyId(order.shopify_order_id);
         if (existing) {
-          update('orders', ['financial_status', 'email', 'shipping_address', 'country_code', 'note'], existing.id, order);
+          // Shopify can deliver "created, not paid yet" after "paid".
+          const paid = existing.financial_status === 'paid' && order.financial_status === 'pending';
+          const fields = [...(paid ? [] : ['financial_status']), 'email', 'shipping_address', 'country_code', 'note'];
+          if (!existing.redacted) update('orders', fields, existing.id, order);
           return { order: repo.getOrder(existing.id), created: false };
         }
         const { lastInsertRowid } = q(`
@@ -193,6 +196,23 @@ export function createRepo(db) {
           insertItem.run(orderId, item.shopify_line_item_id, item.sku, item.title, item.variant_title, item.quantity, item.price);
         }
         return { order: repo.getOrder(orderId), created: true };
+      });
+    },
+
+    // Forgets who the customer was, but keeps what was sold and what it cost. Without ids: every order.
+    redactOrders(shopifyOrderIds) {
+      return repo.transaction(() => {
+        const ids = shopifyOrderIds
+          ? shopifyOrderIds.map((id) => repo.getOrderByShopifyId(id)?.id).filter(Boolean)
+          : q('SELECT id FROM orders')
+              .all()
+              .map((row) => row.id);
+        for (const id of ids) {
+          q('UPDATE orders SET email = NULL, shipping_address = NULL, note = NULL, redacted = 1 WHERE id = ?').run(id);
+          q("UPDATE whatsapp_messages SET body = '[removed]', sender = NULL WHERE order_id = ?").run(id);
+          q("UPDATE events SET message = '[message removed]' WHERE order_id = ? AND message LIKE '% wrote on WhatsApp: %'").run(id);
+        }
+        return ids.length;
       });
     },
 
@@ -524,6 +544,13 @@ export function createRepo(db) {
     },
 
     // ---- dashboard -----------------------------------------------------------
+
+    // What a new store still has to add before orders can go out.
+    setupCounts() {
+      return q(`
+        SELECT (SELECT COUNT(*) FROM suppliers) AS suppliers, (SELECT COUNT(*) FROM supplier_products) AS products,
+          (SELECT COUNT(*) FROM orders) AS orders`).get();
+    },
 
     stats({ days = 30 } = {}) {
       const since = `-${days} days`;

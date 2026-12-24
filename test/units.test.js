@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { availableBySku } from '../src/inventory.js';
 import { parseOfferCsv, validateOffer } from '../src/offers.js';
+import { clientCredentials } from '../src/shopify/auth.js';
 import { createShopifyClient } from '../src/shopify/client.js';
 import { parseShopifyOrder, signShopifyWebhook, verifyShopifyWebhook } from '../src/shopify/webhooks.js';
 
@@ -69,6 +70,8 @@ test('inventory available = sum of active supplier stock', () => {
   assert.equal(totals.get('B'), 0, 'SKUs with no active supplier are published as sold out');
 });
 
+const fixedToken = { token: async () => 't', refused: () => false };
+
 function fakeFetch(responses) {
   const calls = [];
   const fetchImpl = async (url, init) => {
@@ -110,7 +113,7 @@ test("createFulfillment fulfils only this supplier's line items across fulfillme
     },
     { body: { data: { fulfillmentCreate: { fulfillment: { id: 'gid://shopify/Fulfillment/9', status: 'SUCCESS' }, userErrors: [] } } } },
   ]);
-  const client = createShopifyClient({ shop: 's.myshopify.com', accessToken: 't', apiVersion: '2026-10', fetchImpl });
+  const client = createShopifyClient({ shop: 's.myshopify.com', auth: fixedToken, apiVersion: '2026-10', fetchImpl });
   const result = await client.createFulfillment({
     shopifyOrderId: '77',
     lines: [{ shopifyLineItemId: '11', quantity: 2 }],
@@ -136,7 +139,7 @@ test('Shopify client retries when throttled and surfaces user errors', async () 
   ]);
   const client = createShopifyClient({
     shop: 's.myshopify.com',
-    accessToken: 't',
+    auth: fixedToken,
     apiVersion: '2026-10',
     fetchImpl,
     sleep: async () => {},
@@ -159,8 +162,12 @@ test('Dev Dashboard apps get a client-credentials token that is cached and refre
     { body: { access_token: 'tok-2', expires_in: 86399 } },
     { body: { data: { shop: { name: 'A' } } } },
   ]);
-  const client = createShopifyClient({ shop: 'my-store', clientId: 'cid', clientSecret: 'sec', apiVersion: '2026-10', fetchImpl });
-  assert.equal(client.configured, true);
+  const client = createShopifyClient({
+    shop: 'my-store.myshopify.com',
+    auth: clientCredentials({ shop: 'my-store.myshopify.com', clientId: 'cid', clientSecret: 'sec', fetchImpl }),
+    apiVersion: '2026-10',
+    fetchImpl,
+  });
   await client.graphql('{ shop { name } }');
   await client.graphql('{ shop { name } }');
   await client.graphql('{ shop { name } }');

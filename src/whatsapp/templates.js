@@ -9,14 +9,15 @@ export const TEMPLATES = {
     name: 'supplier_price_request',
     body: [
       'Hello {{1}},',
-      'We have a new order and need your price. Our reference is {{2}}.',
-      'Products: {{3}}',
-      'Deliver to: {{4}}',
-      'Please tap the button below to enter your price in {{5}}, your shipping cost and the delivery time. Please answer {{6}}.',
+      '{{2}} has a new order and needs your price. The reference is {{3}}.',
+      'Products: {{4}}',
+      'Deliver to: {{5}}',
+      'Please tap the button below to enter your price in {{6}}, your shipping cost and the delivery time. Please answer {{7}}.',
       'This is only a price request, so please do not ship anything yet.',
     ].join('\n\n'),
     example: [
       'Wang Trading',
+      'Mug & Co.',
       '1048-Q31',
       '2 x W-88 Ceramic Mug (Black)',
       '742 Evergreen Terrace, Austin, TX, 78701',
@@ -29,15 +30,16 @@ export const TEMPLATES = {
     name: 'supplier_purchase_order',
     body: [
       'Hello {{1}},',
-      'Please ship this order directly to our customer. Our reference is {{2}}.',
-      'Products: {{3}}',
-      'Ship to: {{4}}',
-      'Agreed cost: {{5}}',
-      'Note from the customer: {{6}}',
+      '{{2}} has chosen you for an order. Please ship it directly to the customer. The reference is {{3}}.',
+      'Products: {{4}}',
+      'Ship to: {{5}}',
+      'Agreed cost: {{6}}',
+      'Note from the customer: {{7}}',
       'Please tap the button below to accept the order. Once it has shipped, use the same button to add the tracking number.',
     ].join('\n\n'),
     example: [
       'Wang Trading',
+      'Mug & Co.',
       '1048-8',
       '2 x W-88 Ceramic Mug (Black)',
       'Sam Miller, 742 Evergreen Terrace, Austin, TX, 78701, Phone: +1 512 555 0142',
@@ -50,12 +52,12 @@ export const TEMPLATES = {
     name: 'supplier_order_cancelled',
     body: [
       'Hello {{1}},',
-      'Order {{2}} is cancelled. Please do not ship it.',
-      'Products: {{3}}',
-      'Reason: {{4}}',
+      '{{2}} has cancelled order {{3}}. Please do not ship it.',
+      'Products: {{4}}',
+      'Reason: {{5}}',
       'If you have already shipped this order, please reply to this message as soon as possible.',
     ].join('\n\n'),
-    example: ['Wang Trading', '1048-8', '2 x W-88 Ceramic Mug (Black)', 'the customer cancelled the order'],
+    example: ['Wang Trading', 'Mug & Co.', '1048-8', '2 x W-88 Ceramic Mug (Black)', 'the customer cancelled the order'],
     button: 'Open the order',
   },
 };
@@ -100,7 +102,7 @@ function deadline(isoTime) {
 }
 
 function valuesFor(kind, data, reason) {
-  const start = [cut(oneLine(data.supplier.name), 60), cut(oneLine(data.reference), 40), null];
+  const start = [cut(oneLine(data.supplier.name), 60), cut(oneLine(data.store.name), 60), cut(oneLine(data.reference), 40), null];
   if (kind === 'quote_request') {
     return [...start, address(data.deliver_to), oneLine(data.currency) || 'our store currency', deadline(data.reply_by)];
   }
@@ -112,6 +114,7 @@ function valuesFor(kind, data, reason) {
   return [...start, cut(oneLine(reason), 100) || 'not given'];
 }
 
+const PRODUCTS = 3; // filled in last, with the room that is left
 const fill = (body, values) => body.replace(/\{\{(\d+)\}\}/g, (_, n) => values[n - 1]);
 
 /**
@@ -127,22 +130,22 @@ export function buildMessage(kind, data, reason) {
     body,
     values.map((value) => value ?? ''),
   ).length;
-  values[2] = products(data.items, BODY_LIMIT - used);
+  values[PRODUCTS] = products(data.items, BODY_LIMIT - used);
   return { template: name, values, code: shortCode(data.quote_url || data.portal_url), text: fill(body, values) };
 }
 
 // Button links may only vary at the end and are safest without special characters, so they use
-// short codes: q31-<token> is price request 31, o8-<token> is purchase order 8.
+// short codes: <store>-q31-<token> is price request 31 of that store, <store>-o8-<token> is purchase order 8.
 const PAGES = { q: 'quotes', o: 'orders' };
 
 function shortCode(url) {
-  const [, page, id, token] = /\/supplier\/(quotes|orders)\/(\d+)\?token=([0-9a-f]+)$/.exec(url);
-  return `${page[0]}${id}-${token}`;
+  const [, store, page, id, token] = /\/store\/([a-z0-9]+)\/supplier\/(quotes|orders)\/(\d+)\?token=([0-9a-f]+)$/.exec(url);
+  return `${store}-${page[0]}${id}-${token}`;
 }
 
 export function pageForCode(code) {
-  const match = /^([qo])(\d+)-([0-9a-f]+)$/.exec(code);
-  return match && `/supplier/${PAGES[match[1]]}/${match[2]}?token=${match[3]}`;
+  const match = /^([a-z0-9]+)-([qo])(\d+)-([0-9a-f]+)$/.exec(code);
+  return match && `/store/${match[1]}/supplier/${PAGES[match[2]]}/${match[3]}?token=${match[4]}`;
 }
 
 // The definitions as Meta's Message Templates API takes them.
@@ -156,7 +159,7 @@ export function templateDefinitions(publicUrl) {
       {
         type: 'BUTTONS',
         buttons: [
-          { type: 'URL', text: button, url: `${publicUrl}/s/{{1}}`, example: [`${name.includes('price') ? 'q31' : 'o8'}-0a1b2c3d`] },
+          { type: 'URL', text: button, url: `${publicUrl}/s/{{1}}`, example: [`abc123-${name.includes('price') ? 'q31' : 'o8'}-0a1b2c3d`] },
         ],
       },
     ],

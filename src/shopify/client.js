@@ -1,71 +1,30 @@
 import { randomUUID } from 'node:crypto';
+import { ShopifyAuthError, ShopifyError } from './auth.js';
 
 const MAX_ATTEMPTS = 4;
 
-export class ShopifyError extends Error {}
-
-export function normalizeShopDomain(shop) {
-  const domain = String(shop || '')
-    .trim()
-    .replace(/^https?:\/\//, '')
-    .replace(/\/.*$/, '');
-  if (!domain) return '';
-  return domain.includes('.') ? domain : `${domain}.myshopify.com`;
-}
-
-/**
- * Authenticates with either a fixed Admin API token (older custom apps) or, for apps created in
- * Shopify's Dev Dashboard, the app's client ID + secret, exchanged for a 24-hour token that is
- * refreshed automatically (client credentials grant).
- */
-export function createShopifyClient({
-  shop,
-  accessToken,
-  clientId,
-  clientSecret,
-  apiVersion,
-  fetchImpl = globalThis.fetch,
-  sleep = defaultSleep,
-}) {
-  const domain = normalizeShopDomain(shop);
-  const configured = Boolean(domain && (accessToken || (clientId && clientSecret)));
-  const endpoint = `https://${domain}/admin/api/${apiVersion}/graphql.json`;
-  let cachedToken = null;
-
-  async function token() {
-    if (accessToken) return accessToken;
-    if (cachedToken && cachedToken.expiresAt - 60_000 > Date.now()) return cachedToken.value;
-    const res = await fetchImpl(`https://${domain}/admin/oauth/access_token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ grant_type: 'client_credentials', client_id: clientId, client_secret: clientSecret }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok || !body.access_token) {
-      throw new ShopifyError(
-        `Could not get a Shopify access token (HTTP ${res.status}: ${body.error_description || body.error || 'no token'}). ` +
-          'Check the client ID/secret and that the app is installed on this store.',
-      );
-    }
-    cachedToken = { value: body.access_token, expiresAt: Date.now() + (Number(body.expires_in) || 3600) * 1000 };
-    return cachedToken.value;
-  }
+/** Shopify's Admin API for one store. `auth` supplies access tokens (see auth.js). */
+export function createShopifyClient({ shop, auth, apiVersion, fetchImpl = globalThis.fetch, sleep = defaultSleep }) {
+  const endpoint = `https://${shop}/admin/api/${apiVersion}/graphql.json`;
 
   async function graphql(query, variables = {}) {
-    if (!configured)
-      throw new ShopifyError('Shopify is not configured (SHOPIFY_SHOP plus SHOPIFY_CLIENT_ID/SECRET or SHOPIFY_ADMIN_TOKEN).');
     for (let attempt = 1; ; attempt++) {
-      const res = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': await token() },
-        body: JSON.stringify({ query, variables }),
-        signal: AbortSignal.timeout(20_000),
-      });
+      let res;
+      const token = await auth.token();
+      try {
+        res = await fetchImpl(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': token },
+          body: JSON.stringify({ query, variables }),
+          signal: AbortSignal.timeout(20_000),
+        });
+      } catch (err) {
+        throw new ShopifyError(`Could not reach Shopify: ${err.message}`);
+      }
       const body = await res.json().catch(() => ({}));
-      if (res.status === 401 && cachedToken && attempt < MAX_ATTEMPTS) {
-        cachedToken = null; // revoked or expired early: fetch a fresh one
-        continue;
+      if (res.status === 401) {
+        if (auth.refused() && attempt < MAX_ATTEMPTS) continue; // expired early: ask for a fresh one
+        throw new ShopifyAuthError('Shopify no longer accepts our access to this store (HTTP 401).');
       }
       const throttled = res.status === 429 || body.errors?.some?.((e) => e.extensions?.code === 'THROTTLED');
       if ((throttled || res.status >= 500) && attempt < MAX_ATTEMPTS) {
@@ -85,8 +44,43 @@ export function createShopifyClient({
   }
 
   return {
-    configured,
     graphql,
+
+    // Who we are connected to, and what we are allowed to do there.
+    async identify() {
+      const data = await graphql(`
+        query Identify {
+          shop {
+            name
+            myshopifyDomain
+          }
+          currentAppInstallation {
+            accessScopes {
+              handle
+            }
+          }
+        }
+      `);
+      return {
+        name: data.shop.name,
+        shop: data.shop.myshopifyDomain,
+        scopes: data.currentAppInstallation.accessScopes.map((scope) => scope.handle),
+      };
+    },
+
+    async listLocations() {
+      const data = await graphql(`
+        query Locations {
+          locations(first: 50) {
+            nodes {
+              id
+              name
+            }
+          }
+        }
+      `);
+      return data.locations.nodes;
+    },
 
     /**
      * Mark the given line items fulfilled with the supplier's tracking number.
@@ -214,6 +208,21 @@ export function createShopifyClient({
       assertNoUserErrors(result.inventorySetQuantities, 'inventorySetQuantities');
     },
 
+    async listWebhooks() {
+      const data = await graphql(`
+        query Webhooks {
+          webhookSubscriptions(first: 100) {
+            nodes {
+              id
+              topic
+              uri
+            }
+          }
+        }
+      `);
+      return data.webhookSubscriptions.nodes;
+    },
+
     async registerWebhook(topic, uri) {
       const result = await graphql(
         `
@@ -235,6 +244,24 @@ export function createShopifyClient({
       );
       assertNoUserErrors(result.webhookSubscriptionCreate, `Subscribing to ${topic}`);
       return result.webhookSubscriptionCreate.webhookSubscription;
+    },
+
+    async deleteWebhook(id) {
+      const result = await graphql(
+        `
+          mutation Unsubscribe($id: ID!) {
+            webhookSubscriptionDelete(id: $id) {
+              deletedWebhookSubscriptionId
+              userErrors {
+                field
+                message
+              }
+            }
+          }
+        `,
+        { id },
+      );
+      assertNoUserErrors(result.webhookSubscriptionDelete, 'Unsubscribing');
     },
   };
 }

@@ -1,14 +1,20 @@
-// Sends a fake, correctly signed "orders/paid" webhook to a running server, as Shopify would.
-// Usage: npm run simulate-order -- [SKU[:QTY] ...] [--country=US]
+// Sends a made-up, correctly signed "orders/paid" message to the running server, as Shopify would.
+// Only for the demo account that "npm run seed" creates, so no real store gets made-up orders.
+// Usage: npm run simulate-order -- [SKU[:QTY] ...] [--country=US] [--email=demo@example.com]
 import { loadConfig } from '../src/config.js';
 import { signShopifyWebhook } from '../src/shopify/webhooks.js';
+import { openPlatform } from './open.js';
 
 const config = loadConfig();
-if (!config.shopify.webhookSecret) {
-  console.error('Set SHOPIFY_WEBHOOK_SECRET (any value works for local testing).');
+const { accounts } = openPlatform(config);
+const args = process.argv.slice(2);
+const email = args.find((a) => a.startsWith('--email='))?.slice('--email='.length) || 'demo@example.com';
+const account = accounts.byEmail(email);
+const connection = account && accounts.shopify(account.id);
+if (connection?.method !== 'demo') {
+  console.error(`${email} is not a demo account. Run "npm run seed" first.`);
   process.exit(1);
 }
-const args = process.argv.slice(2);
 const country = (args.find((a) => a.startsWith('--country=')) || '--country=US').split('=')[1].toUpperCase();
 const skus = args.filter((a) => !a.startsWith('--'));
 const lines = (skus.length ? skus : ['MUG-BLK:2', 'CAP-RED']).map((entry, i) => {
@@ -36,13 +42,14 @@ const payload = {
   line_items: lines,
 };
 const body = JSON.stringify(payload);
-const res = await fetch(`http://localhost:${config.port}/webhooks/shopify`, {
+const res = await fetch(`http://localhost:${config.port}/webhooks/shopify/${account.key}`, {
   method: 'POST',
   headers: {
     'Content-Type': 'application/json',
     'X-Shopify-Topic': 'orders/paid',
+    'X-Shopify-Shop-Domain': connection.shop,
     'X-Shopify-Webhook-Id': `sim-${id}`,
-    'X-Shopify-Hmac-Sha256': signShopifyWebhook(body, config.shopify.webhookSecret),
+    'X-Shopify-Hmac-Sha256': signShopifyWebhook(body, connection.credentials.clientSecret),
   },
   body,
 });

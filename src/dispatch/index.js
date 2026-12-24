@@ -1,11 +1,18 @@
 import { createHmac } from 'node:crypto';
 import nodemailer from 'nodemailer';
 import { escapeHtml } from '../web/html.js';
+import { postPublicly } from './post.js';
 
 export class DispatchError extends Error {}
 
-export function createMailer(smtpUrl) {
-  return smtpUrl ? nodemailer.createTransport(smtpUrl) : null;
+// Everything is sent from the platform's own address, so it does not end up as spam. Callers may set the name.
+export function createMailer({ smtpUrl, from }) {
+  if (!smtpUrl) return null;
+  const transport = nodemailer.createTransport(smtpUrl);
+  const address = /<([^>]+)>/.exec(from)?.[1] ?? from;
+  return {
+    sendMail: ({ fromName, ...mail }) => transport.sendMail({ from: fromName ? { name: fromName, address } : from, ...mail }),
+  };
 }
 
 /**
@@ -15,11 +22,11 @@ export function createMailer(smtpUrl) {
  *  - webhook:  a signed JSON POST to the supplier's own system
  *  - manual:   nothing is sent; you contact the supplier yourself from the dashboard
  */
-export function createDispatcher({ mailer, from, whatsapp, fetchImpl = globalThis.fetch }) {
+export function createDispatcher({ mailer, whatsapp, post = postPublicly }) {
   async function sendEmail(supplier, subject, text, html) {
-    if (!mailer) throw new DispatchError('SMTP_URL is not configured, so email suppliers cannot be reached.');
+    if (!mailer) throw new DispatchError('Email is not switched on here yet. This is a problem on our side.');
     if (!supplier.email) throw new DispatchError(`Supplier ${supplier.name} has no email address.`);
-    await mailer.sendMail({ from, to: supplier.email, subject, text, html });
+    await mailer.sendMail({ to: supplier.email, subject, text, html });
   }
 
   async function postWebhook(supplier, event, payload) {
@@ -27,8 +34,7 @@ export function createDispatcher({ mailer, from, whatsapp, fetchImpl = globalThi
     const body = JSON.stringify({ event, data: payload });
     let res;
     try {
-      res = await fetchImpl(supplier.webhook_url, {
-        method: 'POST',
+      res = await post(supplier.webhook_url, {
         headers: {
           'Content-Type': 'application/json',
           'X-Event': event,
@@ -36,15 +42,11 @@ export function createDispatcher({ mailer, from, whatsapp, fetchImpl = globalThi
           'X-Signature-SHA256': createHmac('sha256', supplier.api_key).update(body).digest('hex'),
         },
         body,
-        signal: AbortSignal.timeout(15_000),
       });
     } catch (err) {
       throw new DispatchError(`Could not reach ${supplier.webhook_url}: ${err.message}`);
     }
-    if (!res.ok) {
-      const detail = (await res.text().catch(() => '')).slice(0, 300);
-      throw new DispatchError(`Supplier endpoint returned HTTP ${res.status} ${detail}`.trim());
-    }
+    if (res.status < 200 || res.status > 299) throw new DispatchError(`Supplier endpoint returned HTTP ${res.status}.`);
   }
 
   return {
@@ -66,7 +68,7 @@ export function createDispatcher({ mailer, from, whatsapp, fetchImpl = globalThi
       if (supplier.dispatch_method === 'manual') return;
       if (supplier.dispatch_method === 'whatsapp') return whatsapp.sendCancellation(supplier, po, reason);
       if (supplier.dispatch_method === 'webhook') return postWebhook(supplier, 'purchase_order.cancelled', { ...po, reason });
-      const text = `Please CANCEL order ${po.reference} and do not ship it.\n\nReason: ${reason}\n`;
+      const text = `Please CANCEL order ${po.reference} from ${po.store.name} and do not ship it.\n\nReason: ${reason}\n`;
       return sendEmail(
         supplier,
         `CANCELLED: order ${po.reference} – do not ship`,
@@ -112,7 +114,7 @@ export function quoteRequestText(request) {
   return [
     `Hello ${request.supplier.name},`,
     '',
-    `Please send us your best price${currency} for this order (reference ${request.reference}):`,
+    `${request.store.name} has a new order. Please send your best price${currency} (reference ${request.reference}):`,
     '',
     ...itemLines(request.items),
     '',
@@ -130,7 +132,7 @@ export function quoteRequestText(request) {
 function quoteRequestHtml(request) {
   return `
     <p>Hello ${escapeHtml(request.supplier.name)},</p>
-    <p>Please send us your best price${request.currency ? ` in ${escapeHtml(request.currency)}` : ''} for this order (reference <strong>${escapeHtml(request.reference)}</strong>):</p>
+    <p>${escapeHtml(request.store.name)} has a new order. Please send your best price${request.currency ? ` in ${escapeHtml(request.currency)}` : ''} (reference <strong>${escapeHtml(request.reference)}</strong>):</p>
     ${itemTable(request.items)}
     <p><strong>Deliver to:</strong><br>${addressLines(request.deliver_to).map(escapeHtml).join('<br>')}</p>
     <p><a href="${escapeHtml(request.quote_url)}"><strong>Enter your price</strong></a></p>
@@ -142,7 +144,7 @@ export function purchaseOrderText(po) {
   return [
     `Hello ${po.supplier.name},`,
     '',
-    `Please ship the following order (reference ${po.reference}) directly to our customer.`,
+    `Please ship this order from ${po.store.name} (reference ${po.reference}) directly to the customer.`,
     '',
     'Items:',
     ...itemLines(po.items),
@@ -163,7 +165,7 @@ export function purchaseOrderText(po) {
 function purchaseOrderHtml(po) {
   return `
     <p>Hello ${escapeHtml(po.supplier.name)},</p>
-    <p>Please ship order <strong>${escapeHtml(po.reference)}</strong> directly to our customer.</p>
+    <p>Please ship order <strong>${escapeHtml(po.reference)}</strong> from ${escapeHtml(po.store.name)} directly to the customer.</p>
     ${itemTable(po.items)}
     <p><strong>Ship to:</strong><br>${addressLines(po.ship_to).map(escapeHtml).join('<br>')}</p>
     ${po.note ? `<p><strong>Customer note:</strong> ${escapeHtml(po.note)}</p>` : ''}

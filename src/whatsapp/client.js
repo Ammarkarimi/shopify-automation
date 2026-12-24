@@ -8,7 +8,7 @@ export class WhatsAppError extends Error {
   }
 }
 
-// What to do about the errors a store owner is likely to meet. Everything else shows Meta's own text.
+// What to do about the errors that are likely to happen. Everything else shows Meta's own text.
 const RUN_SETUP = 'Run "npm run setup-whatsapp" to see what is wrong.';
 const TOKEN = 'The WhatsApp access token no longer works. Create a new one and put it in WHATSAPP_ACCESS_TOKEN.';
 const ADVICE = {
@@ -30,6 +30,12 @@ export function describeError({ code, message, title, error_data: data } = {}) {
   const detail = [data?.details || message || title || 'unknown error', code !== undefined && `code ${code}`].filter(Boolean).join(', ');
   return ADVICE[code] ? `${ADVICE[code]} (${detail})` : `WhatsApp error: ${detail}`;
 }
+
+// Only the supplier's number is up to the store owner. Everything else is between the platform and Meta,
+// so the store owner is told that much and the details go to the server log.
+const THEIR_NUMBER = 131026;
+export const OUR_PROBLEM = 'WhatsApp is not working on our side at the moment. This is not something you can fix.';
+export const publicText = (code, text) => (code !== THEIR_NUMBER && ADVICE[code] ? OUR_PROBLEM : text);
 
 export function verifyWhatsAppSignature(rawBody, header, appSecret) {
   if (!appSecret || !header || !Buffer.isBuffer(rawBody)) return false;
@@ -97,6 +103,10 @@ export function createWhatsAppClient(config, { fetchImpl = globalThis.fetch } = 
       if (!id) throw new WhatsAppError('WhatsApp did not confirm the message.');
       return { id, waId: data.contacts?.[0]?.wa_id || null, userId: data.contacts?.[0]?.user_id || null };
     },
+
+    // Free text is only allowed within 24 hours after the person wrote to us.
+    sendText: ({ to, text }) =>
+      call('POST', `${phoneNumberId}/messages`, { body: { messaging_product: 'whatsapp', to, type: 'text', text: { body: text } } }),
 
     // ---- one-time setup (see setup.js) ----------------------------------------
 

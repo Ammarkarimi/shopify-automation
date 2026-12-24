@@ -1,6 +1,6 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
 import { Router } from 'express';
-import { configProblems } from '../config.js';
+import { BRAND } from '../brand.js';
+import { missingWhatsAppSettings } from '../config.js';
 import { syncInventoryToShopify } from '../inventory.js';
 import { parseOfferCsv, validateOffer } from '../offers.js';
 import { UpdateError } from '../orders.js';
@@ -9,6 +9,7 @@ import { purchaseOrderText } from '../dispatch/index.js';
 import { QuoteError } from '../quotes.js';
 import { badge, html, money, page } from './html.js';
 import { answerFromForm, quoteSection } from './quotes.js';
+import { settingsRouter } from './settings.js';
 import { normalizePhone } from '../whatsapp/phone.js';
 import { chatButton, deliveryState, messageTable, repliesRow } from './whatsapp.js';
 
@@ -17,6 +18,7 @@ const NAV = [
   ['/admin/orders', 'Orders'],
   ['/admin/suppliers', 'Suppliers'],
   ['/admin/products', 'Products'],
+  ['/admin/settings', 'Settings'],
 ];
 const ORDER_FILTERS = [
   'choose_supplier',
@@ -29,11 +31,6 @@ const ORDER_FILTERS = [
   'cancelled',
 ];
 const METHODS = { whatsapp: 'WhatsApp', email: 'Email', webhook: 'Webhook (API)', manual: 'Manual (I message them myself)' };
-
-function safeEqual(a, b) {
-  const hash = (value) => createHash('sha256').update(String(value)).digest();
-  return timingSafeEqual(hash(a), hash(b));
-}
 
 const pct = (value) => `${Math.round(value * 100)}%`;
 const shortDate = (value) => (value ? String(value).slice(0, 16) : '');
@@ -56,52 +53,107 @@ function supplierFields(body) {
   const webhookUrl = String(body.webhook_url || '').trim() || null;
   if (method === 'whatsapp' && !phone) throw new Error('WhatsApp suppliers need a WhatsApp number.');
   if (method === 'email' && !email) throw new Error('Email suppliers need an email address.');
-  if (method === 'webhook' && !/^https?:\/\//i.test(webhookUrl || '')) throw new Error('Webhook suppliers need an http(s) webhook URL.');
+  if (method === 'webhook' && !/^https:\/\//i.test(webhookUrl || ''))
+    throw new Error('Webhook suppliers need a webhook URL that starts with https://.');
   const rating = Number(body.rating || 4);
   if (!(rating >= 1 && rating <= 5)) throw new Error('Rating must be between 1 and 5.');
   return { name, email, phone, dispatch_method: method, webhook_url: webhookUrl, rating, notes: String(body.notes || '').trim() || null };
 }
 
-export function adminRouter({ repo, service, shopify, config, logger }) {
+/** The dashboard of one store. Only its owner gets here (see app.js). */
+export function adminRouter(tenant, platform) {
+  const { id, repo, service, shopify, config, logger } = tenant;
+  const { accounts, mailer } = platform;
   const router = Router();
   const askForQuotes = config.supplierSelection === 'quotes';
 
-  // HTTP basic auth with the credentials from ADMIN_USER / ADMIN_PASSWORD.
-  router.use((req, res, next) => {
-    if (!config.admin.password) return res.status(503).send('Set ADMIN_PASSWORD to enable the dashboard.');
-    const match = /^Basic\s+(.+)$/i.exec(req.get('Authorization') || '');
-    if (match) {
-      const decoded = Buffer.from(match[1], 'base64').toString('utf8');
-      const split = decoded.indexOf(':');
-      if (
-        split > 0 &&
-        safeEqual(decoded.slice(0, split), config.admin.user) &&
-        safeEqual(decoded.slice(split + 1), config.admin.password)
-      ) {
-        return next();
-      }
-    }
-    res.set('WWW-Authenticate', 'Basic realm="Order Router", charset="UTF-8"').status(401).send('Login required');
-  });
-
-  // Browsers resend basic-auth credentials automatically, so refuse form posts that come from other sites.
-  router.use((req, res, next) => {
-    if (req.method !== 'POST') return next();
-    const source = req.get('Origin') || req.get('Referer');
-    let host = null;
-    try {
-      host = source ? new URL(source).host : null;
-    } catch {
-      /* unparseable origin: treat as foreign */
-    }
-    if (source && host !== req.get('Host')) return res.status(403).send('Cross-site request blocked.');
-    next();
-  });
-
-  const render = (req, res, { title, active, body }) => {
-    const flash = req.query.err ? { type: 'error', message: req.query.err } : req.query.msg ? { message: req.query.msg } : null;
-    res.send(page({ title: `${title} · Order Router`, nav: NAV, active, flash, body }));
+  const render = (req, res, { title, active, body, error = req.query.err }) => {
+    const flash = error ? { type: 'error', message: error } : req.query.msg ? { message: req.query.msg } : null;
+    res.send(page({ title: `${title} · ${BRAND}`, nav: NAV, active, flash, body, storeName: config.storeName }));
   };
+
+  router.use(settingsRouter({ tenant, platform, render, back }));
+
+  // What a new store still has to do, until its first order has arrived.
+  function setupSteps() {
+    const account = accounts.get(id);
+    const connection = accounts.shopify(id);
+    const { suppliers, products, orders } = repo.setupCounts();
+    const steps = [
+      ...(mailer
+        ? [
+            {
+              done: Boolean(account.email_confirmed_at),
+              title: 'Confirm your email address',
+              text: `We sent a link to ${account.email}. Open it to confirm.`,
+              action: html`<form method="post" action="/admin/settings/confirm-email">
+                <button class="secondary">Send it again</button>
+              </form>`,
+            },
+          ]
+        : []),
+      {
+        done: Boolean(connection?.connected),
+        title: 'Connect your Shopify store',
+        text: 'Then new orders show up here on their own.',
+        link: ['/admin/shopify', 'Connect Shopify'],
+      },
+      {
+        done: suppliers > 0,
+        title: 'Add your suppliers',
+        text: 'Their name, and their WhatsApp number or email address.',
+        link: ['/admin/suppliers', 'Add a supplier'],
+      },
+      {
+        done: products > 0,
+        title: 'Tell us who supplies what',
+        text: 'Open a supplier and add the SKU of each product they can ship. Use the same SKUs as in Shopify.',
+        link: ['/admin/suppliers', 'Add products'],
+      },
+    ];
+    return orders > 0 && steps.every((step) => step.done) ? null : steps;
+  }
+
+  const setupList = (steps) => {
+    const next = steps.findIndex((step) => !step.done);
+    return html`<section class="card setup">
+      <h2>${next < 0 ? 'All set. Your next Shopify order will show up here.' : 'Get ready for your first order'}</h2>
+      <ol>
+        ${steps.map(
+          ({ done, title, text, link, action }, i) =>
+            html`<li class="${done ? 'done' : i === next ? 'next' : ''}">
+              <div>
+                <strong>${title}</strong>${done
+                  ? html` <span class="badge ok">done</span>`
+                  : html`<br /><span class="muted">${text}</span>`}
+              </div>
+              ${!done && link ? html`<a class="button ${i === next ? '' : 'secondary'}" href="${link[0]}">${link[1]}</a>` : ''}
+              ${!done && action ? action : ''}
+            </li>`,
+        )}
+      </ol>
+    </section>`;
+  };
+
+  // Things that stop orders from flowing, and who has to act.
+  function currentProblems() {
+    const connection = accounts.shopify(id);
+    const methods = new Set(
+      repo
+        .listSuppliers()
+        .filter((s) => s.active)
+        .map((s) => s.dispatch_method),
+    );
+    return [
+      connection?.problem && html`${connection.problem} <a href="/admin/shopify">Open the Shopify page</a>`,
+      methods.has('whatsapp') &&
+        missingWhatsAppSettings(platform.config).length &&
+        'WhatsApp is not switched on here yet, so suppliers on WhatsApp get no messages. This is up to us. Until then, set them to Email or Manual.',
+      methods.has('email') &&
+        !mailer &&
+        'Email is not switched on here yet, so suppliers on email get no messages. This is up to us. Until then, set them to Manual.',
+    ].filter(Boolean);
+  }
 
   const orderRow = (o) =>
     html`<tr>
@@ -130,75 +182,72 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
 
   router.get('/', (req, res) => {
     const stats = repo.stats({ days: 30 });
-    const usesWhatsApp = repo.listSuppliers().some((s) => s.active && s.dispatch_method === 'whatsapp');
-    const problems = configProblems(config, { usesWhatsApp });
+    const problems = currentProblems();
+    const steps = setupSteps();
     const replies = repo.listWhatsAppMessages({ direction: 'in', limit: 10 });
+    const replyList = replies.length
+      ? html`<h2>Latest WhatsApp replies</h2>
+          <div class="card">${messageTable(replies, { showSupplier: true })}</div>`
+      : '';
     const attention = repo.listOrders({ status: 'needs_attention', limit: 20 });
     const toChoose = repo.listOrders({ status: 'choose_supplier', limit: 50 });
     render(req, res, {
       title: 'Dashboard',
       active: '/admin',
       body: html` <h1>Dashboard</h1>
-        ${problems.length
-          ? html`<div class="flash error">
-              <strong>Setup incomplete:</strong>
-              <ul>
-                ${problems.map((p) => html`<li>${p}</li>`)}
-              </ul>
-            </div>`
-          : ''}
-        <div class="grid">
-          <div class="stat">
-            <div class="label">Orders · 30 days</div>
-            <div class="value">${stats.orders}</div>
-          </div>
-          <div class="stat">
-            <div class="label">Revenue · 30 days</div>
-            <div class="value">${money(stats.revenue)}</div>
-          </div>
-          <div class="stat">
-            <div class="label">Supplier cost</div>
-            <div class="value">${money(stats.cost)}</div>
-          </div>
-          <div class="stat">
-            <div class="label">Gross profit</div>
-            <div class="value">${money(stats.profit)}</div>
-          </div>
-          ${askForQuotes
-            ? html`<div class="stat">
-                  <div class="label">Waiting for your choice</div>
-                  <div class="value">${stats.byStatus.choose_supplier || 0}</div>
+        ${problems.length ? problems.map((problem) => html`<div class="flash error">${problem}</div>`) : ''}
+        ${steps ? setupList(steps) : ''}
+        ${repo.setupCounts().orders
+          ? html`<div class="grid">
+                <div class="stat">
+                  <div class="label">Orders · 30 days</div>
+                  <div class="value">${stats.orders}</div>
                 </div>
                 <div class="stat">
-                  <div class="label">Waiting for prices</div>
-                  <div class="value">${stats.byStatus.awaiting_quotes || 0}</div>
-                </div>`
-            : ''}
-          <div class="stat">
-            <div class="label">Needs attention</div>
-            <div class="value">${stats.byStatus.needs_attention || 0}</div>
-          </div>
-          <div class="stat">
-            <div class="label">In progress</div>
-            <div class="value">${(stats.byStatus.processing || 0) + (stats.byStatus.partially_fulfilled || 0)}</div>
-          </div>
-        </div>
-        <p class="muted">
-          Gross profit = order totals (incl. shipping and tax charged) minus what suppliers charge you. Payment fees and ads are not
-          included.
-        </p>
-        ${askForQuotes
-          ? html`<h2>Choose a supplier</h2>
-              <div class="card">${ordersTable(toChoose)}</div>`
-          : ''}
-        <h2>Needs attention</h2>
-        <div class="card">${ordersTable(attention)}</div>
-        ${replies.length
-          ? html`<h2>Latest WhatsApp replies</h2>
-              <div class="card">${messageTable(replies, { showSupplier: true })}</div>`
-          : ''}
-        <h2>Latest orders</h2>
-        <div class="card">${ordersTable(repo.listOrders({ limit: 15 }))}</div>`,
+                  <div class="label">Revenue · 30 days</div>
+                  <div class="value">${money(stats.revenue)}</div>
+                </div>
+                <div class="stat">
+                  <div class="label">Supplier cost</div>
+                  <div class="value">${money(stats.cost)}</div>
+                </div>
+                <div class="stat">
+                  <div class="label">Gross profit</div>
+                  <div class="value">${money(stats.profit)}</div>
+                </div>
+                ${askForQuotes
+                  ? html`<div class="stat">
+                        <div class="label">Waiting for your choice</div>
+                        <div class="value">${stats.byStatus.choose_supplier || 0}</div>
+                      </div>
+                      <div class="stat">
+                        <div class="label">Waiting for prices</div>
+                        <div class="value">${stats.byStatus.awaiting_quotes || 0}</div>
+                      </div>`
+                  : ''}
+                <div class="stat">
+                  <div class="label">Needs attention</div>
+                  <div class="value">${stats.byStatus.needs_attention || 0}</div>
+                </div>
+                <div class="stat">
+                  <div class="label">In progress</div>
+                  <div class="value">${(stats.byStatus.processing || 0) + (stats.byStatus.partially_fulfilled || 0)}</div>
+                </div>
+              </div>
+              <p class="muted">
+                Gross profit = order totals (incl. shipping and tax charged) minus what suppliers charge you. Payment fees and ads are not
+                included.
+              </p>
+              ${askForQuotes
+                ? html`<h2>Choose a supplier</h2>
+                    <div class="card">${ordersTable(toChoose)}</div>`
+                : ''}
+              <h2>Needs attention</h2>
+              <div class="card">${ordersTable(attention)}</div>
+              ${replyList}
+              <h2>Latest orders</h2>
+              <div class="card">${ordersTable(repo.listOrders({ limit: 15 }))}</div>`
+          : replyList}`,
     });
   });
 
@@ -361,7 +410,7 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
 
     function purchaseOrderRow(so) {
       const open = ['pending', 'sent', 'accepted'].includes(so.status);
-      const portal = `${config.publicUrl}/supplier/orders/${so.id}?token=${service.portalToken(so.id)}`;
+      const portal = `${config.storeUrl}/supplier/orders/${so.id}?token=${service.portalToken(so.id)}`;
       const message = open ? purchaseOrderText(service.buildPurchaseOrder(so)) : '';
       const messages = chat.filter((m) => m.supplier_order_id === so.id);
       return html`<tr>
@@ -565,7 +614,7 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
                 </tr>`,
             )}
           </table>
-          ${suppliers.length ? '' : html`<p class="muted">Add your 3–4 suppliers below, then their price lists.</p>`}
+          ${suppliers.length ? '' : html`<p class="muted">Add your suppliers below, then the products each of them can ship.</p>`}
         </div>
         <h2>Add supplier</h2>
         <div class="card">${supplierForm({ action: '/admin/suppliers', button: 'Add supplier' })}</div>`,
@@ -676,19 +725,19 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
             <button class="secondary">Generate new key</button>
           </form>
           <ul class="muted">
-            <li><code>GET ${config.publicUrl}/api/supplier/quotes</code> – open price requests</li>
+            <li><code>GET ${config.storeUrl}/api/supplier/quotes</code> – open price requests</li>
             <li>
-              <code>POST ${config.publicUrl}/api/supplier/quotes/{id}</code> –
+              <code>POST ${config.storeUrl}/api/supplier/quotes/{id}</code> –
               <code>{"items":[{"sku","unit_price"}], "shipping_cost", "delivery_days", "note"}</code> or
               <code>{"declined":true, "reason"}</code>
             </li>
-            <li><code>GET ${config.publicUrl}/api/supplier/orders</code> – open purchase orders</li>
+            <li><code>GET ${config.storeUrl}/api/supplier/orders</code> – open purchase orders</li>
             <li>
-              <code>POST ${config.publicUrl}/api/supplier/orders/{id}/status</code> –
+              <code>POST ${config.storeUrl}/api/supplier/orders/{id}/status</code> –
               <code>{"status":"accepted"|"rejected"|"shipped", "tracking_number", "tracking_company", "tracking_url", "reason"}</code>
             </li>
             <li>
-              <code>PUT ${config.publicUrl}/api/supplier/inventory</code> –
+              <code>PUT ${config.storeUrl}/api/supplier/inventory</code> –
               <code>{"items":[{"sku","stock","cost","shipping_cost","shipping_days"}]}</code>
             </li>
             <li>
@@ -759,8 +808,7 @@ export function adminRouter({ repo, service, shopify, config, logger }) {
             <button class="secondary">Sync stock to Shopify now</button>
           </form>
           <span class="muted"
-            >Shopify stock = total stock across active suppliers. Runs automatically every ${config.jobs.inventorySyncMinutes}
-            minutes.</span
+            >Shopify stock = total stock across active suppliers. Turn on automatic updates in <a href="/admin/settings">Settings</a>.</span
           >
         </div>
         ${[...bySku.entries()].map(([sku, offers]) => {

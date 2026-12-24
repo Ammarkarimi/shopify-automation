@@ -5,6 +5,8 @@ import { ACTIVE_SO_STATUSES, now } from './repo.js';
 import { parseShopifyOrder } from './shopify/webhooks.js';
 
 const OPEN_SO_STATUSES = ['pending', 'sent', 'accepted'];
+const NO_ADDRESS =
+  'Shopify sent this order without a delivery address. If the customer did enter one, your Shopify app has no access to it: request access to protected customer data (name, email, address and phone) in the app.';
 
 /**
  * The order pipeline:
@@ -23,9 +25,9 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
 
   async function alertAdmin(subject, text) {
     logger.warn(`ALERT: ${subject}`);
-    if (!mailer || !config.admin.email) return;
+    if (!mailer || !config.alertEmail) return;
     try {
-      await mailer.sendMail({ from: config.email.from, to: config.admin.email, subject: `[Orders] ${subject}`, text });
+      await mailer.sendMail({ to: config.alertEmail, subject: `[${config.storeName}] ${subject}`, text });
     } catch (err) {
       logger.error(`Could not email admin alert: ${err.message}`);
     }
@@ -69,6 +71,7 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
       order_name: order.name,
       currency: order.currency,
       created_at: supplierOrder.created_at,
+      store: { name: config.storeName },
       supplier: { id: supplier.id, name: supplier.name },
       ship_to: buildShipTo(order),
       items: items.map((i) => ({
@@ -83,8 +86,8 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
       shipping_cost: supplierOrder.shipping_cost,
       total_cost: Math.round((supplierOrder.items_cost + supplierOrder.shipping_cost) * 100) / 100,
       note: order.note,
-      portal_url: `${config.publicUrl}/supplier/orders/${supplierOrder.id}?token=${portalToken(supplierOrder.id)}`,
-      status_api_url: `${config.publicUrl}/api/supplier/orders/${supplierOrder.id}/status`,
+      portal_url: `${config.storeUrl}/supplier/orders/${supplierOrder.id}?token=${portalToken(supplierOrder.id)}`,
+      status_api_url: `${config.storeUrl}/api/supplier/orders/${supplierOrder.id}/status`,
     };
   }
 
@@ -354,6 +357,10 @@ export function createOrderService({ repo, shopify, dispatcher, mailer, config, 
           result.order.id,
           `Order ${order.name} received from Shopify (${items.length} line item(s), ${order.financial_status || 'unknown'} payment).`,
         );
+        if (!order.shipping_address && items.length) {
+          event(result.order.id, NO_ADDRESS, { level: 'warn' });
+          alertAdmin(`Order ${order.name} has no delivery address`, `${NO_ADDRESS}\n\n${config.publicUrl}/admin/orders/${result.order.id}`);
+        }
       }
       return result;
     },

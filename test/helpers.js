@@ -1,31 +1,34 @@
 import { createHmac } from 'node:crypto';
+import { ACCOUNT_MIGRATIONS, createAccounts } from '../src/accounts.js';
 import { createApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { openDatabase } from '../src/db.js';
-import { createDispatcher } from '../src/dispatch/index.js';
-import { createOrderService } from '../src/orders.js';
-import { createRepo } from '../src/repo.js';
 import { signShopifyWebhook } from '../src/shopify/webhooks.js';
-import { createWhatsAppChannel } from '../src/whatsapp/channel.js';
+import { createTenants } from '../src/tenants.js';
 import { createWhatsAppClient } from '../src/whatsapp/client.js';
 import { TEMPLATES } from '../src/whatsapp/templates.js';
 
 export const WEBHOOK_SECRET = 'test-webhook-secret';
-export const ADMIN_AUTH = `Basic ${Buffer.from('admin:pw').toString('base64')}`;
+const quiet = { debug() {}, info() {}, warn() {}, error() {} };
 
-// With `graph` (see fakeGraph) messages go through the real dispatcher and WhatsApp client.
-export function makeHarness(env = {}, { graph } = {}) {
+/** The whole platform in memory. `fetchImpl` stands in for Shopify, `graph` for WhatsApp (see fakeGraph). */
+export function makePlatform(env = {}, { graph, fetchImpl, mailer, post } = {}) {
   const config = loadConfig({
     APP_SECRET: 'test-app-secret-0123456789',
-    SHOPIFY_WEBHOOK_SECRET: WEBHOOK_SECRET,
-    ADMIN_PASSWORD: 'pw',
     PUBLIC_URL: 'https://router.example.com',
     MAX_DISPATCH_ATTEMPTS: '2',
     ...env,
   });
-  const logger = { debug() {}, info() {}, warn() {}, error() {} };
-  const repo = createRepo(openDatabase(':memory:'));
+  const accounts = createAccounts(openDatabase(':memory:', ACCOUNT_MIGRATIONS), { secret: config.appSecret });
+  const whatsapp = createWhatsAppClient(config.whatsapp, { fetchImpl: graph?.fetch });
+  const sleep = async () => {};
+  const tenants = createTenants({ accounts, config, mailer, whatsapp, logger: quiet, dataDir: ':memory:', fetchImpl, sleep, post });
+  const app = createApp({ accounts, tenants, mailer, whatsapp, config, logger: quiet, fetchImpl, sleep });
+  return { config, accounts, tenants, app };
+}
 
+// One store that is connected to Shopify. With `graph` its messages go through the real dispatcher and WhatsApp client.
+export function makeHarness(env = {}, { graph } = {}) {
   const asked = [];
   const mails = [];
   const sent = [];
@@ -47,21 +50,40 @@ export function makeHarness(env = {}, { graph } = {}) {
   };
 
   const fulfillments = [];
-  const shopify = {
-    configured: true,
-    fail: false,
-    async createFulfillment(input) {
-      if (shopify.fail) throw new Error('Shopify is down');
-      fulfillments.push(input);
-      return { fulfillmentId: `gid://shopify/Fulfillment/${fulfillments.length}`, alreadyFulfilled: false };
-    },
+  const { accounts, tenants, app } = makePlatform(env, { graph, mailer });
+  const account = accounts.create({ storeName: 'Mug & Co.', email: 'me@example.com', passwordHash: 'x', confirmed: true });
+  accounts.saveShopify(account.id, {
+    shop: 'mugs.myshopify.com',
+    method: 'keys',
+    credentials: { clientId: 'cid', clientSecret: WEBHOOK_SECRET },
+  });
+  const tenant = tenants.get(account.id);
+  const { repo, service, shopify, config } = tenant;
+  shopify.createFulfillment = async (input) => {
+    if (shopify.fail) throw new Error('Shopify is down');
+    fulfillments.push(input);
+    return { fulfillmentId: `gid://shopify/Fulfillment/${fulfillments.length}`, alreadyFulfilled: false };
   };
-
-  const whatsapp = graph && createWhatsAppChannel({ client: createWhatsAppClient(config.whatsapp, { fetchImpl: graph.fetch }), repo });
-  const dispatcher = graph ? createDispatcher({ mailer, from: 'shop@example.com', whatsapp }) : fakeDispatcher;
-  const service = createOrderService({ repo, shopify, dispatcher, mailer, config, logger });
-  const app = createApp({ repo, service, shopify, config, logger });
-  return { config, repo, service, app, asked, mails, sent, cancelled, failing, fulfillments, shopify };
+  if (!graph) Object.assign(tenant.dispatcher, fakeDispatcher);
+  return {
+    config,
+    repo,
+    service,
+    app,
+    accounts,
+    tenants,
+    account,
+    asked,
+    mails,
+    sent,
+    cancelled,
+    failing,
+    fulfillments,
+    shopify,
+    store: `/store/${account.key}`,
+    login: { Cookie: `__Host-session=${accounts.startSession(account.id)}` },
+    postWebhook: (base, payload, options) => postWebhook(`${base}/webhooks/shopify/${account.key}`, payload, options),
+  };
 }
 
 export async function listen(app) {
@@ -94,9 +116,9 @@ export function shopifyOrder({ lines, country = 'US', financial_status = 'paid',
   };
 }
 
-export function postWebhook(base, payload, { topic = 'orders/paid', webhookId = `wh-${Math.random()}`, secret = WEBHOOK_SECRET } = {}) {
+export function postWebhook(url, payload, { topic = 'orders/paid', webhookId = `wh-${Math.random()}`, secret = WEBHOOK_SECRET } = {}) {
   const body = JSON.stringify(payload);
-  return fetch(`${base}/webhooks/shopify`, {
+  return fetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -188,4 +210,153 @@ export function postWhatsApp(base, value, { secret = WHATSAPP_ENV.WHATSAPP_APP_S
     },
     body,
   });
+}
+
+/**
+ * Stands in for Shopify: `stores[domain] = { clientId, clientSecret, scopes }` are the stores that installed an app.
+ * Keeps the webhooks and shipments we create, and hands out tokens the way Shopify documents.
+ */
+export function fakeShopify(stores) {
+  const shopify = { stores, webhooks: [], fulfillments: [], inventory: [], tokens: new Map(), requests: [], refuseOrders: false };
+  const reply = (body, status = 200) => new Response(JSON.stringify(body), { status });
+  let n = 0;
+
+  function grant(shop, extra = {}) {
+    const access = `shpat_${++n}`;
+    shopify.tokens.set(access, shop);
+    return reply({ access_token: access, scope: stores[shop].scopes.join(','), ...extra });
+  }
+
+  function answerTokenRequest(shop, form) {
+    const store = stores[shop];
+    if (!store || form.get('client_id') !== store.clientId || form.get('client_secret') !== store.clientSecret) {
+      return reply({ error: 'invalid_client', error_description: 'The client is not known.' }, 400);
+    }
+    if (form.get('grant_type') === 'client_credentials') return grant(shop, { expires_in: 86399 });
+    const renewal = form.get('grant_type') === 'refresh_token';
+    if (renewal ? form.get('refresh_token') !== store.refreshToken : form.get('code') !== store.code || form.get('expiring') !== '1') {
+      return reply({ error: 'invalid_grant' }, 401);
+    }
+    store.code = null; // works once
+    store.refreshToken = `shprt_${++n}`;
+    return grant(shop, { expires_in: 3600, refresh_token: store.refreshToken, refresh_token_expires_in: 7776000 });
+  }
+
+  function answerGraphql(shop, { query, variables }) {
+    const operation = /(?:query|mutation) (\w+)/.exec(query)[1];
+    const answers = {
+      Identify: () => ({
+        shop: { name: shop.split('.')[0], myshopifyDomain: shop },
+        currentAppInstallation: { accessScopes: stores[shop].scopes.map((handle) => ({ handle })) },
+      }),
+      Locations: () => ({ locations: { nodes: [{ id: 'gid://shopify/Location/7', name: 'Main warehouse' }] } }),
+      Webhooks: () => ({ webhookSubscriptions: { nodes: shopify.webhooks.filter((hook) => hook.shop === shop) } }),
+      Subscribe: () => {
+        const { topic, webhookSubscription } = variables;
+        if (shopify.refuseOrders && topic.startsWith('ORDERS_')) {
+          const message = 'This app is not approved to subscribe to webhook topics containing protected customer data.';
+          return { webhookSubscriptionCreate: { webhookSubscription: null, userErrors: [{ field: ['topic'], message }] } };
+        }
+        const hook = { id: `gid://shopify/WebhookSubscription/${++n}`, shop, topic, uri: webhookSubscription.uri };
+        shopify.webhooks.push(hook);
+        return { webhookSubscriptionCreate: { webhookSubscription: hook, userErrors: [] } };
+      },
+      Unsubscribe: () => {
+        shopify.webhooks = shopify.webhooks.filter((hook) => hook.id !== variables.id);
+        return { webhookSubscriptionDelete: { deletedWebhookSubscriptionId: variables.id, userErrors: [] } };
+      },
+      FulfillmentOrders: () => {
+        const order = stores[shop].orders?.find((o) => variables.id.endsWith(`/${o.id}`));
+        const line = (l) => ({ id: `FOL-${l.id}`, remainingQuantity: l.quantity, lineItem: { id: `gid://shopify/LineItem/${l.id}` } });
+        const nodes = order && [{ id: `FO-${order.id}`, status: 'OPEN', lineItems: { nodes: order.line_items.map(line) } }];
+        return { order: order ? { fulfillmentOrders: { nodes } } : null };
+      },
+      FulfillmentCreate: () => {
+        shopify.fulfillments.push({ shop, ...variables.fulfillment });
+        const fulfillment = { id: `gid://shopify/Fulfillment/${++n}`, status: 'SUCCESS' };
+        return { fulfillmentCreate: { fulfillment, userErrors: [] } };
+      },
+      VariantBySku: () => {
+        const sku = JSON.parse(variables.query.slice('sku:'.length));
+        return { productVariants: { nodes: [{ sku, inventoryItem: { id: `gid://shopify/InventoryItem/${sku}` } }] } };
+      },
+      SetQuantities: () => {
+        shopify.inventory.push({ shop, ...variables.input });
+        return { inventorySetQuantities: { userErrors: [] } };
+      },
+    };
+    return reply({ data: answers[operation]() });
+  }
+
+  shopify.fetch = async (url, { headers, body }) => {
+    const { host, pathname } = new URL(url);
+    shopify.requests.push({ host, pathname, body });
+    if (pathname === '/admin/oauth/access_token') return answerTokenRequest(host, body);
+    if (!/^\/admin\/api\/\d{4}-\d\d\/graphql\.json$/.test(pathname)) return reply({ errors: 'Not Found' }, 404);
+    if (shopify.tokens.get(headers['X-Shopify-Access-Token']) !== host || !stores[host]) {
+      return reply({ errors: '[API] Invalid API key or access token' }, 401);
+    }
+    return answerGraphql(host, JSON.parse(body));
+  };
+
+  // What Shopify does when someone buys something: tells everyone who subscribed. Returns the HTTP statuses.
+  shopify.deliver = (
+    base,
+    shop,
+    topic,
+    payload,
+    { triggeredAt = new Date().toISOString(), publicUrl = 'https://router.example.com' } = {},
+  ) =>
+    Promise.all(
+      shopify.webhooks
+        .filter((hook) => hook.shop === shop && hook.topic === topic)
+        .map(async (hook) => {
+          const text = JSON.stringify(payload);
+          const res = await fetch(hook.uri.replace(publicUrl, base), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Shopify-Topic': topic.toLowerCase().replace('_', '/'),
+              'X-Shopify-Shop-Domain': shop,
+              'X-Shopify-Webhook-Id': `wh-${++n}`,
+              'X-Shopify-Triggered-At': triggeredAt,
+              'X-Shopify-Hmac-Sha256': signShopifyWebhook(text, stores[shop].clientSecret),
+            },
+            body: text,
+          });
+          return res.status;
+        }),
+    );
+  return shopify;
+}
+
+// A browser without a screen: keeps cookies, sends the Origin header, follows redirects.
+export function makeBrowser(base) {
+  const jar = new Map();
+  async function go(path, init = {}) {
+    let url = new URL(path, base);
+    let options = init;
+    for (let hops = 0; hops < 10; hops++) {
+      const cookie = [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
+      const res = await fetch(url, { ...options, redirect: 'manual', headers: { ...options.headers, ...(cookie && { Cookie: cookie }) } });
+      for (const line of res.headers.getSetCookie()) {
+        const [pair, ...attributes] = line.split('; ');
+        const [name, value] = pair.split('=');
+        if (value && !attributes.includes('Expires=Thu, 01 Jan 1970 00:00:00 GMT')) jar.set(name, value);
+        else jar.delete(name);
+      }
+      const location = res.headers.get('location');
+      if (!location) return { status: res.status, url, text: await res.text(), headers: res.headers };
+      url = new URL(location, url);
+      if (url.origin !== new URL(base).origin) return { status: res.status, url, text: '', headers: res.headers };
+      options = {};
+    }
+    throw new Error('too many redirects');
+  }
+  return {
+    jar,
+    get: (path) => go(path),
+    post: (path, fields = {}, headers = {}) =>
+      go(path, { method: 'POST', body: new URLSearchParams(fields), headers: { Origin: new URL(base).origin, ...headers } }),
+  };
 }

@@ -22,32 +22,28 @@ function oneOf(name, value, options) {
 
 export function loadConfig(env = process.env) {
   const port = num(env.PORT, 3000);
+  const publicUrl = (env.PUBLIC_URL || `http://localhost:${port}`).replace(/\/+$/, '');
   return {
     port,
-    publicUrl: (env.PUBLIC_URL || `http://localhost:${port}`).replace(/\/+$/, ''),
-    databasePath: env.DATABASE_PATH || './data/platform.db',
-    // Signs supplier portal links. Must stay stable, or links already emailed stop working.
+    publicUrl,
+    // Holds accounts.db and one database per account.
+    dataDir: env.DATA_DIR || './data',
+    // Signs supplier links and encrypts Shopify keys. Must stay the same, or both stop working.
     appSecret: env.APP_SECRET || '',
     logLevel: env.LOG_LEVEL || 'info',
+    // How many proxies (such as the hosting company's HTTPS server) stand in front of this one.
+    trustProxy: num(env.TRUST_PROXY, publicUrl.startsWith('https:') ? 1 : 0),
+    // Shown on the privacy page.
+    supportEmail: env.SUPPORT_EMAIL || '',
+    // So that one account cannot run up the WhatsApp bill or get the email address blocked.
+    messagesPerDay: num(env.MESSAGES_PER_DAY, 300),
 
     shopify: {
-      shop: env.SHOPIFY_SHOP || '', // your-store.myshopify.com
-      // Dev Dashboard apps (all new apps since 2026): client ID + secret.
+      // Our own Shopify app, which lets people connect their store with one click. Without it they connect with their own keys.
       clientId: env.SHOPIFY_CLIENT_ID || '',
       clientSecret: env.SHOPIFY_CLIENT_SECRET || '',
-      // Older custom apps created in the Shopify admin: a fixed shpat_ token.
-      accessToken: env.SHOPIFY_ADMIN_TOKEN || '',
       apiVersion: env.SHOPIFY_API_VERSION || '2026-10',
-      // Webhooks subscribed through the API are signed with the app's client secret.
-      webhookSecret: env.SHOPIFY_WEBHOOK_SECRET || env.SHOPIFY_CLIENT_SECRET || '',
-      locationId: env.SHOPIFY_LOCATION_ID || '', // needed only for inventory sync
       notifyCustomer: bool(env.SHOPIFY_NOTIFY_CUSTOMER, true),
-    },
-
-    admin: {
-      user: env.ADMIN_USER || 'admin',
-      password: env.ADMIN_PASSWORD || '',
-      email: env.ADMIN_EMAIL || '',
     },
 
     email: {
@@ -71,7 +67,7 @@ export function loadConfig(env = process.env) {
     },
 
     orders: {
-      // Unpaid orders (e.g. cash on delivery) are held until Shopify marks them paid.
+      // Unpaid orders (e.g. cash on delivery) are held until Shopify marks them paid. Each account can change this.
       processUnpaid: bool(env.PROCESS_UNPAID_ORDERS, false),
     },
 
@@ -81,7 +77,7 @@ export function loadConfig(env = process.env) {
     supplierSelection: oneOf('SUPPLIER_SELECTION', env.SUPPLIER_SELECTION, ['quotes', 'auto']),
 
     quotes: {
-      // After this long, stop waiting for suppliers that have not answered (0 = wait for everyone).
+      // After this long, stop waiting for suppliers that have not answered (0 = wait for everyone). Each account can change this.
       deadlineHours: num(env.QUOTE_DEADLINE_HOURS, 24),
     },
 
@@ -120,22 +116,19 @@ export function missingWhatsAppSettings({ whatsapp }) {
   ].flatMap(([name, value]) => (value ? [] : [name]));
 }
 
-export function configProblems(config, { usesWhatsApp = false } = {}) {
+// For the server log at start-up. People with an account see their own steps on the dashboard instead.
+export function configProblems(config) {
   const problems = [];
-  if (!config.appSecret || config.appSecret.length < 16) {
-    problems.push('APP_SECRET must be set to a random string of at least 16 characters.');
+  if (!config.publicUrl.startsWith('https:')) {
+    problems.push(`PUBLIC_URL is ${config.publicUrl}. Shopify and WhatsApp can only reach a public https:// address.`);
   }
-  if (!config.admin.password) problems.push('ADMIN_PASSWORD is not set; the admin dashboard is disabled.');
-  const { shopify } = config;
-  if (!shopify.webhookSecret)
-    problems.push('SHOPIFY_CLIENT_SECRET (or SHOPIFY_WEBHOOK_SECRET) is not set; Shopify webhooks will be rejected.');
-  if (!shopify.shop || !(shopify.accessToken || (shopify.clientId && shopify.clientSecret))) {
-    problems.push('Shopify API access is not set up (SHOPIFY_SHOP + SHOPIFY_CLIENT_ID/SECRET); tracking numbers will not reach Shopify.');
+  if (!config.shopify.clientId || !config.shopify.clientSecret) {
+    problems.push('SHOPIFY_CLIENT_ID/SECRET are not set; stores can only be connected with their own keys, not with one click.');
   }
-  if (!config.email.smtpUrl) problems.push('SMTP_URL is not set; email suppliers and admin alerts cannot be emailed.');
+  if (!config.email.smtpUrl) {
+    problems.push('SMTP_URL is not set; no email is sent: no address confirmation, password reset, alerts or price requests by email.');
+  }
   const missing = missingWhatsAppSettings(config);
-  if (missing.length && (usesWhatsApp || missing.length < 5)) {
-    problems.push(`WhatsApp is not connected; suppliers on WhatsApp cannot be reached. Not set: ${missing.join(', ')}.`);
-  }
+  if (missing.length) problems.push(`WhatsApp is not connected; suppliers on WhatsApp cannot be reached. Not set: ${missing.join(', ')}.`);
   return problems;
 }

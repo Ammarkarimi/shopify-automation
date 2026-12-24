@@ -5,17 +5,7 @@ import { createWhatsAppClient } from '../src/whatsapp/client.js';
 import { chatLink, normalizePhone } from '../src/whatsapp/phone.js';
 import { setUpWhatsApp } from '../src/whatsapp/setup.js';
 import { TEMPLATES, buildMessage, pageForCode, templateDefinitions } from '../src/whatsapp/templates.js';
-import {
-  ADMIN_AUTH,
-  WHATSAPP_ENV,
-  eventually,
-  fakeGraph,
-  listen,
-  makeHarness,
-  postWebhook,
-  postWhatsApp,
-  shopifyOrder,
-} from './helpers.js';
+import { WHATSAPP_ENV, eventually, fakeGraph, listen, makeHarness, postWhatsApp, shopifyOrder } from './helpers.js';
 
 const form = (fields) => new URLSearchParams(fields);
 
@@ -40,7 +30,7 @@ describe('suppliers on WhatsApp', () => {
 
   async function newOrder(options = {}) {
     const payload = shopifyOrder({ lines: [['MUG', 2]], ...options });
-    assert.equal((await postWebhook(server.base, payload)).status, 200);
+    assert.equal((await h.postWebhook(server.base, payload)).status, 200);
     return eventually(() => {
       const order = h.repo.getOrderByShopifyId(String(payload.id));
       assert.notEqual(order.status, 'received');
@@ -52,10 +42,7 @@ describe('suppliers on WhatsApp', () => {
   const lastTo = (supplier) => graph.sent.findLast((m) => m.to === supplier.phone);
   const orderStatus = (order) => h.repo.getOrder(order.id).status;
   const orderPage = async (order) =>
-    (await (await fetch(`${server.base}/admin/orders/${order.id}`, { headers: { Authorization: ADMIN_AUTH } })).text()).replace(
-      /\s+/g,
-      ' ',
-    );
+    (await (await fetch(`${server.base}/admin/orders/${order.id}`, { headers: h.login })).text()).replace(/\s+/g, ' ');
   const report = (message, status, extra = {}) => postWhatsApp(server.base, { statuses: [{ id: message.id, status, ...extra }] });
   const failure = { errors: [{ code: 131026, title: 'Message undeliverable', error_data: { details: 'Message Undeliverable.' } }] };
   const answer = (order, supplier, price) => {
@@ -199,7 +186,13 @@ describe('suppliers on WhatsApp', () => {
   test('when WhatsApp refuses a message, the order page says what to do', async () => {
     graph.error = { code: 190, message: 'Error validating access token' };
     const order = await newOrder();
-    assert.match(await orderPage(order), /access token no longer works. Create a new one/);
+    const page = await orderPage(order);
+    assert.match(page, /WhatsApp is not working on our side/);
+    assert.doesNotMatch(page, /access token/, 'store owners cannot fix that, so it goes to the server log');
+    graph.error = { code: 131026, message: 'Message undeliverable' };
+    await h.service.retryQuoteRequests();
+    assert.match(await orderPage(order), /Check that it is right and has WhatsApp/);
+    await h.service.askAgain(quoteOf(order, wang).id);
     graph.error = null;
     await h.service.retryQuoteRequests();
     assert.equal(quoteOf(order, wang).status, 'requested');
@@ -247,12 +240,23 @@ describe('suppliers on WhatsApp', () => {
     assert.match(await orderPage(order), /Wang wrote on WhatsApp.*price 4/);
   });
 
-  test('messages from strangers reach the user too', async () => {
+  test('a supplier who writes first is recognised by their number', async () => {
+    await write(ali, 'Hello, we have new lamps');
+    await eventually(() => assert.match(h.mails.at(-1).subject, /Ali wrote on WhatsApp/));
+    const dashboard = await (await fetch(`${server.base}/admin`, { headers: h.login })).text();
+    assert.match(dashboard, /Hello, we have new lamps/);
+  });
+
+  test('a stranger is asked which order they mean, once, and no store sees the message', async () => {
+    const answers = [];
+    graph.routes['POST 1065/messages'] = (data) => (answers.push(data), { messages: [{ id: 'wamid.reply' }] });
     await write({ phone: '+15550001111' }, 'Do you sell lamps?');
-    await eventually(() => assert.match(h.mails.at(-1).subject, /Someone who is not a supplier/));
-    assert.match(h.mails.at(-1).text, /Mr W, \+15550001111:\s+Do you sell lamps\?/);
-    const dashboard = await (await fetch(`${server.base}/admin`, { headers: { Authorization: ADMIN_AUTH } })).text();
-    assert.match(dashboard, /Do you sell lamps\?/);
+    await write({ phone: '+15550001111' }, 'Hello?');
+    await eventually(() => assert.equal(answers.length, 1));
+    assert.equal(answers[0].to, '15550001111');
+    assert.match(answers[0].text.body, /could not tell which order/);
+    assert.equal(h.mails.length, 0);
+    assert.equal(h.repo.listWhatsAppMessages({ direction: 'in' }).length, 0);
   });
 
   test('voice messages, photos, edits and reactions are not silently dropped', async () => {
@@ -288,16 +292,16 @@ describe('suppliers on WhatsApp', () => {
     await start({ WHATSAPP_ACCESS_TOKEN: '' });
     const order = await newOrder();
     assert.equal(graph.calls.length, 0);
-    assert.match(await orderPage(order), /WhatsApp is not connected yet/);
-    const dashboard = await (await fetch(`${server.base}/admin`, { headers: { Authorization: ADMIN_AUTH } })).text();
-    assert.match(dashboard, /WhatsApp is not connected.*WHATSAPP_ACCESS_TOKEN/);
+    assert.match(await orderPage(order), /WhatsApp is not working on our side/);
+    const dashboard = await (await fetch(`${server.base}/admin`, { headers: h.login })).text();
+    assert.match(dashboard, /WhatsApp is not switched on here yet/);
   });
 
   test('suppliers are added with a full international number', async () => {
     const add = async (fields) => {
       const res = await fetch(`${server.base}/admin/suppliers`, {
         method: 'POST',
-        headers: { Authorization: ADMIN_AUTH },
+        headers: h.login,
         body: form({ name: 'New', dispatch_method: 'whatsapp', ...fields }),
         redirect: 'manual',
       });
@@ -314,7 +318,10 @@ describe('suppliers on WhatsApp', () => {
     const order = await newOrder();
     assert.equal(graph.sent.length, 1, 'only Ali is messaged automatically');
     const [, link] = (await orderPage(order)).match(/href="(https:\/\/wa\.me\/8613800138000\?text=[^"]+)"/);
-    assert.match(new URL(link.replace(/&amp;/g, '&')).searchParams.get('text'), /Hello Wang,\n\nPlease send us your best price/);
+    assert.match(
+      new URL(link.replace(/&amp;/g, '&')).searchParams.get('text'),
+      /Hello Wang,\n\nMug & Co\. has a new order\. Please send your best price/,
+    );
   });
 });
 
@@ -346,8 +353,9 @@ test('long orders still fit in a WhatsApp message, and say that something was le
     shipping_cost: 2,
     total_cost: 3,
     note: `${long}\nleave at\tdoor`,
-    quote_url: 'https://x.example/supplier/quotes/31?token=ab',
-    portal_url: 'https://x.example/supplier/orders/8?token=ab',
+    store: { name: 'Mug & Co.' },
+    quote_url: 'https://x.example/store/abc123/supplier/quotes/31?token=ab',
+    portal_url: 'https://x.example/store/abc123/supplier/orders/8?token=ab',
   };
   for (const kind of Object.keys(TEMPLATES)) {
     const { text, values } = buildMessage(kind, data, long);
@@ -358,7 +366,7 @@ test('long orders still fit in a WhatsApp message, and say that something was le
   }
   const { text, code } = buildMessage('quote_request', { ...data, items: items.slice(0, 1), deliver_to: {}, currency: null });
   assert.doesNotMatch(text, /MORE|undefined|null/);
-  assert.equal(pageForCode(code), '/supplier/quotes/31?token=ab');
+  assert.equal(pageForCode(code), '/store/abc123/supplier/quotes/31?token=ab');
 });
 
 test('templates follow the rules Meta rejects submissions for', () => {

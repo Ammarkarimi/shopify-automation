@@ -1,10 +1,15 @@
 import { syncInventoryToShopify } from './inventory.js';
 
-// Background loop that keeps orders moving when something did not happen in real time:
+const AT_ONCE = 10;
+const DAY = 24 * 3_600_000;
+
+// Background loop that keeps every store's orders moving when something did not happen in real time:
 // a missed webhook, a supplier endpoint that was down, a Shopify outage, a silent supplier.
-export function startJobs({ service, repo, shopify, config, logger }) {
-  let running = false;
-  let lastInventorySync = 0;
+export function startJobs({ accounts, tenants, config, logger }) {
+  const running = new Set();
+  const lastSync = new Map();
+  const lastCheck = new Map();
+  let lastTidy = 0;
 
   async function step(name, fn) {
     try {
@@ -14,28 +19,53 @@ export function startJobs({ service, repo, shopify, config, logger }) {
     }
   }
 
-  async function tick() {
-    if (running) return;
-    running = true;
-    try {
-      await step('route waiting orders', () => service.processWaitingOrders());
-      await step('retry price requests', () => service.retryQuoteRequests());
-      await step('close quote deadlines', () => service.closeQuoteDeadlines());
-      await step('retry purchase orders', () => service.retryDispatches());
-      await step('retry Shopify fulfillments', () => service.retryFulfillmentSync());
-      await step('expire unanswered purchase orders', () => service.expireUnansweredSupplierOrders());
-      const syncEvery = config.jobs.inventorySyncMinutes * 60_000;
-      if (syncEvery > 0 && Date.now() - lastInventorySync >= syncEvery) {
-        lastInventorySync = Date.now();
-        await step('inventory sync', () => syncInventoryToShopify({ repo, shopify, config, logger }));
-      }
-    } finally {
-      running = false;
+  const due = (last, id, every) => {
+    if (every <= 0 || Date.now() - (last.get(id) ?? 0) < every) return false;
+    last.set(id, Date.now());
+    return true;
+  };
+
+  async function runStore({ id, key, repo, service, shopify, config: own, logger: log }) {
+    const job = (name, fn) => step(`${name} (store ${key})`, fn);
+    await job('route waiting orders', () => service.processWaitingOrders());
+    await job('retry price requests', () => service.retryQuoteRequests());
+    await job('close quote deadlines', () => service.closeQuoteDeadlines());
+    await job('retry purchase orders', () => service.retryDispatches());
+    await job('retry Shopify fulfillments', () => service.retryFulfillmentSync());
+    await job('expire unanswered purchase orders', () => service.expireUnansweredSupplierOrders());
+    if (due(lastSync, id, config.jobs.inventorySyncMinutes * 60_000)) {
+      await job('inventory sync', () => syncInventoryToShopify({ repo, shopify, config: own, logger: log }));
+    }
+    // Our access ends when it goes unused for 90 days, and this notices early when a store has removed us.
+    if (shopify.configured && due(lastCheck, id, DAY)) {
+      await job('check the Shopify connection', () => shopify.use((client) => client.identify()));
     }
   }
 
-  const timer = setInterval(tick, config.jobs.intervalSeconds * 1000);
+  async function tick() {
+    if (Date.now() - lastTidy > 3_600_000) {
+      lastTidy = Date.now();
+      await step('tidy up', () => accounts.tidy());
+    }
+    // One slow store must not hold up the others, now or in the next round.
+    const waiting = accounts.idsWithStore().filter((id) => !running.has(id));
+    const worker = async () => {
+      for (let id = waiting.shift(); id !== undefined; id = waiting.shift()) {
+        if (running.has(id) || !accounts.get(id)) continue;
+        running.add(id);
+        try {
+          await step(`store ${id}`, () => runStore(tenants.get(id)));
+        } finally {
+          running.delete(id);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: AT_ONCE }, worker));
+  }
+
+  const run = () => tick().catch((err) => logger.error(`Background jobs failed: ${err.stack}`));
+  const timer = setInterval(run, config.jobs.intervalSeconds * 1000);
   timer.unref();
-  setTimeout(tick, 5_000).unref();
+  setTimeout(run, 5_000).unref();
   return { tick, stop: () => clearInterval(timer) };
 }

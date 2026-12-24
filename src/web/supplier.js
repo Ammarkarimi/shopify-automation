@@ -198,7 +198,7 @@ export function supplierPortalRouter({ repo, service }) {
       won:
         purchaseOrder &&
         html`<strong>You got this order.</strong>
-          <a href="/supplier/orders/${purchaseOrder.id}?token=${service.portalToken(purchaseOrder.id)}"
+          <a href="${req.baseUrl}/orders/${purchaseOrder.id}?token=${service.portalToken(purchaseOrder.id)}"
             >Open the order to see the full address and add tracking</a
           >.`,
       lost: 'This order went to another supplier. Thank you for your price. Please do not ship it.',
@@ -211,7 +211,8 @@ export function supplierPortalRouter({ repo, service }) {
         body: html`
           <h1>Price request ${request.reference}</h1>
           <p class="muted">
-            For ${request.supplier.name}.${outcome === 'open' ? ' This is only a price request. Please do not ship anything yet.' : ''}
+            From ${request.store.name}, for
+            ${request.supplier.name}.${outcome === 'open' ? ' This is only a price request. Please do not ship anything yet.' : ''}
           </p>
           ${outcome === 'open'
             ? html`<div class="card">
@@ -274,7 +275,7 @@ export function supplierPortalRouter({ repo, service }) {
     const found = loadQuote(req, res);
     if (!found) return;
     const { quote, token } = found;
-    const back = (params) => res.redirect(303, `/supplier/quotes/${quote.id}?token=${encodeURIComponent(token)}&${params}`);
+    const back = (params) => res.redirect(303, `${req.baseUrl}/quotes/${quote.id}?token=${encodeURIComponent(token)}&${params}`);
     try {
       await service.answerQuote(quote.id, answerFromForm(req.body, service.quotes.buildRequest(quote)));
       back('done=1');
@@ -302,7 +303,7 @@ export function supplierPortalRouter({ repo, service }) {
         flash: notice,
         body: html`
           <h1>Order ${po.reference} ${badge(so.status)}</h1>
-          <p class="muted">For ${po.supplier.name}. Please ship directly to the customer below.</p>
+          <p class="muted">From ${po.store.name}, for ${po.supplier.name}. Please ship directly to the customer below.</p>
           <div class="card">
             <table>
               <tr>
@@ -373,7 +374,7 @@ export function supplierPortalRouter({ repo, service }) {
     const found = load(req, res);
     if (!found) return;
     const { so, token } = found;
-    const back = (params) => res.redirect(303, `/supplier/orders/${so.id}?token=${encodeURIComponent(token)}&${params}`);
+    const back = (params) => res.redirect(303, `${req.baseUrl}/orders/${so.id}?token=${encodeURIComponent(token)}&${params}`);
     try {
       await service.supplierUpdate(so, { status: req.body.action, ...trackingFields(req.body) });
       back('done=1');

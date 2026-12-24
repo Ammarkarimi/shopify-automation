@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, test } from 'node:test';
-import { ADMIN_AUTH, eventually, listen, makeHarness, postWebhook, shopifyOrder } from './helpers.js';
+import { eventually, listen, makeHarness, shopifyOrder } from './helpers.js';
 
 describe('order flow with automatic supplier selection', () => {
   let h;
@@ -51,7 +51,7 @@ describe('order flow with automatic supplier selection', () => {
   const supplierOrders = (payload) => h.repo.listSupplierOrdersForOrder(orderFor(payload).id);
 
   async function supplierPost(supplier, path, body, method = 'POST') {
-    return fetch(`${server.base}/api/supplier${path}`, {
+    return fetch(`${server.base}${h.store}/api/supplier${path}`, {
       method,
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${supplier.api_key}` },
       body: JSON.stringify(body),
@@ -59,14 +59,14 @@ describe('order flow with automatic supplier selection', () => {
   }
 
   test('rejects webhooks with a bad signature', async () => {
-    const res = await postWebhook(server.base, shopifyOrder({ lines: [['MUG', 1]] }), { secret: 'wrong' });
+    const res = await h.postWebhook(server.base, shopifyOrder({ lines: [['MUG', 1]] }), { secret: 'wrong' });
     assert.equal(res.status, 401);
     assert.equal(h.repo.listOrders().length, 0);
   });
 
   test('paid order goes to the best supplier, then tracking flows back to Shopify', async () => {
     const payload = shopifyOrder({ lines: [['MUG', 2]] });
-    assert.equal((await postWebhook(server.base, payload)).status, 200);
+    assert.equal((await h.postWebhook(server.base, payload)).status, 200);
 
     await eventually(() => assert.equal(orderFor(payload).status, 'processing'));
     const [so] = supplierOrders(payload);
@@ -95,9 +95,9 @@ describe('order flow with automatic supplier selection', () => {
 
   test('duplicate deliveries of the same order are processed once', async () => {
     const payload = shopifyOrder({ lines: [['MUG', 1]] });
-    await postWebhook(server.base, payload, { webhookId: 'same' });
-    await postWebhook(server.base, payload, { webhookId: 'same' });
-    await postWebhook(server.base, payload, { webhookId: 'other', topic: 'orders/create' });
+    await h.postWebhook(server.base, payload, { webhookId: 'same' });
+    await h.postWebhook(server.base, payload, { webhookId: 'same' });
+    await h.postWebhook(server.base, payload, { webhookId: 'other', topic: 'orders/create' });
     await eventually(() => assert.equal(orderFor(payload).status, 'processing'));
     assert.equal(h.repo.listOrders().length, 1);
     assert.equal(supplierOrders(payload).length, 1);
@@ -106,19 +106,19 @@ describe('order flow with automatic supplier selection', () => {
 
   test('unpaid orders wait until Shopify reports payment', async () => {
     const payload = shopifyOrder({ lines: [['MUG', 1]], financial_status: 'pending' });
-    await postWebhook(server.base, payload, { topic: 'orders/create' });
+    await h.postWebhook(server.base, payload, { topic: 'orders/create' });
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(orderFor(payload).status, 'received');
     assert.equal(h.sent.length, 0);
 
-    await postWebhook(server.base, { ...payload, financial_status: 'paid' });
+    await h.postWebhook(server.base, { ...payload, financial_status: 'paid' });
     await eventually(() => assert.equal(orderFor(payload).status, 'processing'));
     assert.equal(h.sent.length, 1);
   });
 
   test('destination decides the supplier', async () => {
     const payload = shopifyOrder({ lines: [['MUG', 1]], country: 'DE' });
-    await postWebhook(server.base, payload);
+    await h.postWebhook(server.base, payload);
     await eventually(() => assert.equal(orderFor(payload).status, 'processing'));
     // Euro is pricier than Cheap but much faster to Germany.
     assert.equal(supplierOrders(payload)[0].supplier_id, euro.id);
@@ -126,7 +126,7 @@ describe('order flow with automatic supplier selection', () => {
 
   test('a supplier that declines loses the order to the next best one', async () => {
     const payload = shopifyOrder({ lines: [['MUG', 1]] });
-    await postWebhook(server.base, payload);
+    await h.postWebhook(server.base, payload);
     await eventually(() => assert.equal(orderFor(payload).status, 'processing'));
     const [first] = supplierOrders(payload);
 
@@ -144,14 +144,16 @@ describe('order flow with automatic supplier selection', () => {
     assert.equal(late.status, 409);
 
     // Their portal link now confirms the decline instead of offering actions.
-    const portal = await (await fetch(`${server.base}/supplier/orders/${first.id}?token=${h.service.portalToken(first.id)}`)).text();
+    const portal = await (
+      await fetch(`${server.base}${h.store}/supplier/orders/${first.id}?token=${h.service.portalToken(first.id)}`)
+    ).text();
     assert.match(portal, /You declined this order/);
     assert.doesNotMatch(portal, /Mark as shipped/);
   });
 
   test('order needs attention when every supplier has declined', async () => {
     const payload = shopifyOrder({ lines: [['MUG', 1]] });
-    await postWebhook(server.base, payload);
+    await h.postWebhook(server.base, payload);
     await eventually(() => assert.equal(orderFor(payload).status, 'processing'));
     for (const supplier of [cheap, fast]) {
       const open = supplierOrders(payload).find((so) => so.status === 'sent');
@@ -168,13 +170,13 @@ describe('order flow with automatic supplier selection', () => {
 
   test("suppliers cannot see or change each other's orders", async () => {
     const payload = shopifyOrder({ lines: [['MUG', 1]] });
-    await postWebhook(server.base, payload);
+    await h.postWebhook(server.base, payload);
     await eventually(() => assert.equal(orderFor(payload).status, 'processing'));
     const [so] = supplierOrders(payload);
     assert.equal((await supplierPost(fast, `/orders/${so.id}/status`, { status: 'shipped' })).status, 404);
     assert.equal((await supplierPost({ api_key: 'nope' }, `/orders/${so.id}/status`, { status: 'shipped' })).status, 401);
     const list = await (
-      await fetch(`${server.base}/api/supplier/orders`, { headers: { Authorization: `Bearer ${cheap.api_key}` } })
+      await fetch(`${server.base}${h.store}/api/supplier/orders`, { headers: { Authorization: `Bearer ${cheap.api_key}` } })
     ).json();
     assert.equal(list.orders.length, 1);
     assert.equal(list.orders[0].id, so.id);
@@ -189,7 +191,7 @@ describe('order flow with automatic supplier selection', () => {
     });
     h.repo.patchOffer(h.repo.findOffer(fast.id, 'MUG').id, { active: 0 });
     h.repo.patchOffer(h.repo.findOffer(cheap.id, 'MUG').id, { cost: 1 });
-    await postWebhook(server.base, payload);
+    await h.postWebhook(server.base, payload);
     await eventually(() => assert.equal(orderFor(payload).status, 'processing'));
     const sos = supplierOrders(payload);
     assert.deepEqual(sos.map((so) => so.supplier_id).sort(), [cheap.id, fast.id].sort());
@@ -211,7 +213,7 @@ describe('order flow with automatic supplier selection', () => {
   test('failed deliveries are retried, then the order moves to another supplier', async () => {
     h.failing.add(cheap.id);
     const payload = shopifyOrder({ lines: [['MUG', 1]] });
-    await postWebhook(server.base, payload);
+    await h.postWebhook(server.base, payload);
     await eventually(() => assert.equal(supplierOrders(payload)[0].dispatch_attempts, 1));
     assert.equal(supplierOrders(payload)[0].status, 'pending');
 
@@ -224,7 +226,7 @@ describe('order flow with automatic supplier selection', () => {
 
   test('suppliers that never answer lose the order and are told to cancel', async () => {
     const payload = shopifyOrder({ lines: [['MUG', 1]] });
-    await postWebhook(server.base, payload);
+    await h.postWebhook(server.base, payload);
     await eventually(() => assert.equal(orderFor(payload).status, 'processing'));
     const [so] = supplierOrders(payload);
     h.repo.db.prepare("UPDATE supplier_orders SET sent_at = datetime('now', '-3 days') WHERE id = ?").run(so.id);
@@ -239,7 +241,7 @@ describe('order flow with automatic supplier selection', () => {
 
   test('Shopify outages do not lose tracking numbers', async () => {
     const payload = shopifyOrder({ lines: [['MUG', 1]] });
-    await postWebhook(server.base, payload);
+    await h.postWebhook(server.base, payload);
     await eventually(() => assert.equal(orderFor(payload).status, 'processing'));
     const [so] = supplierOrders(payload);
     h.shopify.fail = true;
@@ -254,9 +256,9 @@ describe('order flow with automatic supplier selection', () => {
 
   test('cancelling in Shopify cancels open purchase orders with the supplier', async () => {
     const payload = shopifyOrder({ lines: [['MUG', 1]] });
-    await postWebhook(server.base, payload);
+    await h.postWebhook(server.base, payload);
     await eventually(() => assert.equal(orderFor(payload).status, 'processing'));
-    await postWebhook(server.base, { ...payload, cancel_reason: 'customer' }, { topic: 'orders/cancelled' });
+    await h.postWebhook(server.base, { ...payload, cancel_reason: 'customer' }, { topic: 'orders/cancelled' });
     await eventually(() => assert.equal(orderFor(payload).status, 'cancelled'));
     await eventually(() => assert.equal(h.cancelled.length, 1));
     assert.equal(supplierOrders(payload)[0].status, 'cancelled');
@@ -269,7 +271,7 @@ describe('order flow with automatic supplier selection', () => {
         ['UNKNOWN', 1],
       ],
     });
-    await postWebhook(server.base, payload);
+    await h.postWebhook(server.base, payload);
     await eventually(() => assert.equal(orderFor(payload).status, 'needs_attention'));
     assert.equal(supplierOrders(payload).length, 1);
 
@@ -316,7 +318,7 @@ describe('order flow with automatic supplier selection', () => {
 
   test('supplier portal link lets email suppliers accept and add tracking', async () => {
     const payload = shopifyOrder({ lines: [['CAP', 1]] });
-    await postWebhook(server.base, payload);
+    await h.postWebhook(server.base, payload);
     await eventually(() => assert.equal(orderFor(payload).status, 'processing'));
     const [so] = supplierOrders(payload);
     const url = h.sent[0].po.portal_url.replace(h.config.publicUrl, server.base);
@@ -335,14 +337,15 @@ describe('order flow with automatic supplier selection', () => {
   });
 
   test('admin dashboard requires login and blocks cross-site posts', async () => {
-    assert.equal((await fetch(`${server.base}/admin`)).status, 401);
-    const home = await fetch(`${server.base}/admin`, { headers: { Authorization: ADMIN_AUTH } });
+    const visitor = await fetch(`${server.base}/admin/orders`, { redirect: 'manual' });
+    assert.equal(visitor.headers.get('location'), '/login?next=%2Fadmin%2Forders');
+    const home = await fetch(`${server.base}/admin`, { headers: h.login });
     assert.equal(home.status, 200);
     assert.match(await home.text(), /Dashboard/);
 
     const forged = await fetch(`${server.base}/admin/suppliers`, {
       method: 'POST',
-      headers: { Authorization: ADMIN_AUTH, Origin: 'https://evil.example', 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: { ...h.login, Origin: 'https://evil.example', 'Content-Type': 'application/x-www-form-urlencoded' },
       body: 'name=Evil&dispatch_method=manual',
     });
     assert.equal(forged.status, 403);
@@ -356,9 +359,9 @@ describe('order flow with automatic supplier selection', () => {
         ['UNKNOWN', 1],
       ],
     });
-    await postWebhook(server.base, payload);
+    await h.postWebhook(server.base, payload);
     await eventually(() => assert.equal(orderFor(payload).status, 'needs_attention'));
-    const headers = { Authorization: ADMIN_AUTH };
+    const headers = h.login;
     for (const path of [
       '/admin',
       '/admin/orders',

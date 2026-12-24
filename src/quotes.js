@@ -119,6 +119,7 @@ export function createQuoteDesk({ repo, dispatcher, config, event, buildShipTo, 
     return {
       id: quote.id,
       reference: reference(order, quote),
+      store: { name: config.storeName },
       supplier: { id: supplier.id, name: supplier.name },
       currency: order.currency,
       deliver_to: deliverTo,
@@ -132,8 +133,8 @@ export function createQuoteDesk({ repo, dispatcher, config, event, buildShipTo, 
         unit_price: i.unit_price,
       })),
       reply_by: until ? until.toISOString() : null,
-      quote_url: `${config.publicUrl}/supplier/quotes/${quote.id}?token=${portalToken(quote.id, 'quote')}`,
-      quote_api_url: `${config.publicUrl}/api/supplier/quotes/${quote.id}`,
+      quote_url: `${config.storeUrl}/supplier/quotes/${quote.id}?token=${portalToken(quote.id, 'quote')}`,
+      quote_api_url: `${config.storeUrl}/api/supplier/quotes/${quote.id}`,
     };
   }
 

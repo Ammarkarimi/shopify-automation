@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+// A store's own database: one file per account. The shared list of accounts is in accounts.js.
 // Each entry runs once, in order. Append new migrations; never edit old ones.
 export const MIGRATIONS = [
   `
@@ -215,25 +216,29 @@ export const MIGRATIONS = [
   CREATE INDEX whatsapp_messages_order ON whatsapp_messages (order_id);
   CREATE INDEX whatsapp_messages_supplier ON whatsapp_messages (supplier_id);
   `,
+  `
+  -- Set when Shopify asked us to forget the customer of this order.
+  ALTER TABLE orders ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
-export function openDatabase(path) {
+export function openDatabase(path, migrations = MIGRATIONS) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
-  migrate(db);
+  migrate(db, migrations);
   return db;
 }
 
-export function migrate(db) {
+export function migrate(db, migrations = MIGRATIONS) {
   const { user_version: current } = db.prepare('PRAGMA user_version').get();
-  if (current >= MIGRATIONS.length) return;
+  if (current >= migrations.length) return;
   // With foreign keys on, replacing a table would delete every row that refers to it.
   db.exec('PRAGMA foreign_keys = OFF');
   try {
-    for (let version = current; version < MIGRATIONS.length; version++) {
+    for (let version = current; version < migrations.length; version++) {
       transaction(db, () => {
-        db.exec(MIGRATIONS[version]);
+        db.exec(migrations[version]);
         const broken = db.prepare('PRAGMA foreign_key_check').all();
         if (broken.length) throw new Error(`Database upgrade ${version + 1} would leave ${broken.length} broken reference(s).`);
         db.exec(`PRAGMA user_version = ${version + 1}`);
