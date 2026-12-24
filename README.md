@@ -6,6 +6,9 @@ product for a price, shows you the **best price** next to the **supplier you usu
 sends the order to the one **you choose**. Their tracking number goes back to Shopify, which emails
 the customer.
 
+Anyone can sign up for a free account on the website, connect their own Shopify store and start using it.
+Every store has its own suppliers, orders and database, and no account can see another's.
+
 ```
  Customer pays in Shopify
           │
@@ -32,7 +35,7 @@ the customer.
 - **Asks all of them for a price at once**, in whatever way suits each supplier:
   - **WhatsApp**: sent automatically from your business number, with a button to a page where they enter
     their price. You see whether each message was delivered and read, and anything they write back
-    appears next to the order. See [WhatsApp](#5-whatsapp).
+    appears next to the order. See [WhatsApp](#4-whatsapp).
   - **Email**: a message with a private link to a page where they type their price. Suppliers need no
     account or software.
   - **Webhook / API**: a signed JSON POST to the supplier's system, which answers through a REST API.
@@ -59,9 +62,28 @@ the customer.
 Prefer no clicking at all? Set `SUPPLIER_SELECTION=auto` and the platform picks a supplier by itself
 from price lists you enter up front. See [Automatic mode](#automatic-mode).
 
+## Accounts
+
+| Landing page | Sign up |
+| --- | --- |
+| ![Landing page](docs/screenshots/13-landing-page.png) | ![Sign up](docs/screenshots/14-sign-up.png) |
+
+| First steps | Connect a store |
+| --- | --- |
+| ![First steps](docs/screenshots/15-first-steps.png) | ![Connect Shopify](docs/screenshots/16-connect-shopify.png) |
+
+1. **Sign up** with a store name, an email address and a password, then confirm the address.
+2. **Connect Shopify**, either with one click (needs [your own Shopify app](#3-one-click-connection-to-shopify))
+   or with the keys of an app the store owner creates themselves.
+3. **Add suppliers** and the products each of them can ship.
+
+*Settings* has the store name, how long to wait for prices, cash on delivery, stock updates, email address,
+password, and deleting the account.
+
 ## See it in action
 
-A walkthrough with four demo suppliers. All names and addresses are made up.
+A walkthrough with four demo suppliers. All names and addresses are made up. (These pictures are from before
+the dashboard got the look above; the steps are the same.)
 
 ### 1. A customer orders, and every supplier is asked for a price
 
@@ -132,10 +154,9 @@ Requires Node.js 22.9 or newer.
 ```bash
 npm install
 cp .env.example .env
-# In .env set: APP_SECRET=<any 32 random chars>, ADMIN_PASSWORD=<choose one>,
-#              SHOPIFY_WEBHOOK_SECRET=local-test, PUBLIC_URL=http://localhost:3000
-npm run seed            # 3 demo suppliers with overlapping products
-npm start               # http://localhost:3000/admin  (user: admin)
+# In .env set: APP_SECRET=<any 32 random chars>, PUBLIC_URL=http://localhost:3000
+npm run seed            # a demo account with 3 suppliers; prints its password
+npm start               # http://localhost:3000
 npm run simulate-order -- MUG-BLK:2 CAP-RED --country=US    # in another terminal
 npm run simulate-order -- MUG-BLK --country=DE
 ```
@@ -143,72 +164,60 @@ npm run simulate-order -- MUG-BLK --country=DE
 Open the order on the dashboard. The demo suppliers are "manual", so under each one click *Enter price*
 (or open the link in *Message* to see the page a supplier gets), then choose one.
 
-## Going live with your store
+## Going live
+
+Steps 1 to 4 are for whoever runs the platform. Steps 5 and 6 are for each store owner.
 
 ### 1. Deploy the server
 
-It needs a public HTTPS address and a persistent disk for its database (a single SQLite file).
+It needs a public HTTPS address and a persistent disk for its databases (SQLite files).
 Any small VPS or a host like Railway, Render or Fly.io works:
 
 ```bash
 docker build -t order-router .
-docker run -d -p 3000:3000 -v order-data:/data --env-file .env order-router
+docker run -d --name order-router -p 3000:3000 -v order-data:/data --env-file .env order-router
 ```
 
-Back up the `/data` volume, since it holds your suppliers, orders and history.
+Set `PUBLIC_URL` to the https address and `APP_SECRET` to a long random string. **Never change
+`APP_SECRET` later**: it encrypts the stores' Shopify keys and signs the suppliers' links.
 
-### 2. Create a Shopify app for your store
+Back up the `/data` volume, since it holds all accounts, suppliers, orders and history.
 
-Since January 2026, new store apps are created in the **Shopify Dev Dashboard** (reachable from
-Shopify admin → *Settings → Apps → Develop apps*), signed in as the store owner's organization:
+### 2. Email
 
-1. Create an app and give it these **Admin API scopes**:
-   `read_orders`, `read_merchant_managed_fulfillment_orders`,
-   `write_merchant_managed_fulfillment_orders`, `read_products`, `read_inventory`, `write_inventory`.
-2. Under *Protected customer data*, request access to **name, email, address and phone**. Without it,
-   order webhooks arrive without the shipping address the suppliers need.
-3. Release the version and **install the app on your store**.
-4. Copy the **Client ID** and **Client secret** into `.env` as `SHOPIFY_CLIENT_ID` /
-   `SHOPIFY_CLIENT_SECRET`, and set `SHOPIFY_SHOP=your-store.myshopify.com`. The platform exchanges
-   them for a short-lived access token and refreshes it automatically.
+Set `SMTP_URL` (any provider: Google Workspace, Postmark, SendGrid, Mailgun, Amazon SES…) and `EMAIL_FROM`.
+Without it nobody can confirm their address or reset a forgotten password, suppliers can't be reached by
+email, and store owners get no alerts when prices are ready or an order has a problem. All stores send from
+this one address, under their own store name; answers go to the store owner.
 
-   *Older store with a legacy custom app?* Put its `shpat_…` token in `SHOPIFY_ADMIN_TOKEN` instead.
+### 3. One-click connection to Shopify
 
-5. Set `PUBLIC_URL` to your server's https address, restart, then subscribe to order webhooks:
+**Without this step** store owners connect with their own keys: *Connect your Shopify store* walks them
+through creating an app in the Shopify Dev Dashboard. That works right away and needs no review.
 
-   ```bash
-   npm run register-webhooks     # subscribes ORDERS_PAID and ORDERS_CANCELLED
-   ```
+For the *Connect with one click* button you need one Shopify app of your own:
 
-6. For stock sync, set `SHOPIFY_LOCATION_ID`: the number at the end of the URL when you open your
-   location in *Settings → Locations*.
+1. In the Shopify Dev Dashboard, create an app with these settings:
 
-### 3. Set up products in Shopify
+   | Setting | Value |
+   | --- | --- |
+   | App URL | `https://your-address/shopify/install` |
+   | Redirect URL | `https://your-address/shopify/callback` |
+   | Scopes | `read_orders,write_merchant_managed_fulfillment_orders,read_products,write_inventory` |
+   | Compliance webhooks (all three) | `https://your-address/webhooks/shopify` |
 
-- Give **every variant a SKU**, the key that links a Shopify product to the suppliers who have it.
-- Turn on *Track quantity* so the stock sync can mark products sold out when no supplier has stock.
-- Keep shipping rates and processing times in Shopify realistic for your slowest likely supplier.
+2. Choose **public distribution**, and request access to **protected customer data** with name, email,
+   address and phone. Orders arrive without a delivery address otherwise.
+3. Put the client ID and secret into `.env` as `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET`, and restart.
+4. Try it with a development store, then submit the app for review. Until Shopify has
+   [approved it](https://shopify.dev/docs/apps/launch/distribution/select-distribution-method), other
+   people's stores can't use the button.
 
-### 4. Add your suppliers
-
-In the dashboard → *Suppliers*: add each supplier, choose how they receive messages, then add the
-products they can supply. Only the SKU is required, since they quote a price for each order. Use the
-form or paste CSV:
-
-```csv
-sku,supplier_sku,cost,shipping_cost,shipping_days,stock,ships_to
-MUG-BLK,A-1001,4.20,3.50,8,250,"US CA"
-TEE-WHT-M,T-778,6.10,3.00,12,,*
-```
-
-`supplier_sku` = the supplier's own product code. `stock` empty = unknown/unlimited. `ships_to` = `*`
-(everywhere) or two-letter country codes. `cost`, `shipping_cost` and `shipping_days` are only used in
-[automatic mode](#automatic-mode).
-
-### 5. WhatsApp
+### 4. WhatsApp
 
 Messages are sent through Meta's official WhatsApp Business API. (Tools that remote-control a normal
-WhatsApp account break WhatsApp's rules and can get your number banned, so this platform doesn't use them.)
+WhatsApp account break WhatsApp's rules and can get your number banned, so this platform doesn't use them.) **All stores send from this one number**, and
+you pay Meta for all of them. `MESSAGES_PER_DAY` limits each store. Every message names the store it is from.
 
 **Before you start, you need**
 
@@ -262,12 +271,27 @@ Then set each supplier to *WhatsApp* and enter their number with its country cod
 **Until this is set up**, set suppliers to *Manual* and enter their WhatsApp number. *Send on WhatsApp* on the
 order page then opens your own WhatsApp with the message already written, and you press send.
 
-### 6. Email (recommended)
+### 5. Set up products in Shopify
 
-Set `SMTP_URL` (any provider: Gmail/Google Workspace app password, Postmark, SendGrid, Mailgun,
-Amazon SES…) and `EMAIL_FROM`. This lets you reach suppliers by email, and lets the platform email you
-at `ADMIN_EMAIL` when prices are ready to compare, a supplier writes back on WhatsApp, or an order has a
-problem.
+- Give **every variant a SKU**, the key that links a Shopify product to the suppliers who have it.
+- Turn on *Track quantity* so the stock sync can mark products sold out when no supplier has stock.
+- Keep shipping rates and processing times in Shopify realistic for your slowest likely supplier.
+
+### 6. Add your suppliers
+
+In the dashboard → *Suppliers*: add each supplier, choose how they receive messages, then add the
+products they can supply. Only the SKU is required, since they quote a price for each order. Use the
+form or paste CSV:
+
+```csv
+sku,supplier_sku,cost,shipping_cost,shipping_days,stock,ships_to
+MUG-BLK,A-1001,4.20,3.50,8,250,"US CA"
+TEE-WHT-M,T-778,6.10,3.00,12,,*
+```
+
+`supplier_sku` = the supplier's own product code. `stock` empty = unknown/unlimited. `ships_to` = `*`
+(everywhere) or two-letter country codes. `cost`, `shipping_cost` and `shipping_days` are only used in
+[automatic mode](#automatic-mode).
 
 ## How prices are compared
 
@@ -277,13 +301,13 @@ problem.
   recent. Purchases count from the moment an order is sent through this platform, so this starts
   empty and fills in as you use it.
 - Suppliers are asked for prices in the currency of the Shopify order.
-- After `QUOTE_DEADLINE_HOURS` (default 24) silent suppliers no longer hold up the order. A late answer
+- After 24 hours (change it in *Settings*) silent suppliers no longer hold up the order. A late answer
   is still accepted until you have chosen.
 - Suppliers can correct their price until you choose.
 
 ## Automatic mode
 
-With `SUPPLIER_SELECTION=auto` nobody is asked for a price. The platform picks a supplier from the
+With `SUPPLIER_SELECTION=auto` (for the whole platform) nobody is asked for a price. The platform picks a supplier from the
 costs, shipping charges and delivery days in your price lists, sends the order, and moves it to the next
 best supplier if the first one declines or doesn't respond. Products without a cost are skipped.
 
@@ -329,19 +353,19 @@ or `rejected` / `failed` / `expired` / `rerouted` (taken back by you) / `cancell
 ## Supplier API
 
 For suppliers with their own system. Auth header: `Authorization: Bearer <supplier API key>` (shown on
-the supplier's dashboard page).
+the supplier's dashboard page, together with the full addresses).
 
 | Method | Path | Body |
 | --- | --- | --- |
-| GET | `/api/supplier/quotes` | — price requests you can still answer |
-| GET | `/api/supplier/quotes/{id}` | — |
-| POST | `/api/supplier/quotes/{id}` | `{"items": [{"sku": "...", "unit_price": 3.6}], "shipping_cost": 3.5, "delivery_days": 6, "note": "..."}` or `{"declined": true, "reason": "..."}` (leave out items you can't supply; `sku` may be your SKU or theirs) |
-| GET | `/api/supplier/orders` | — open purchase orders (`?status=all` for history) |
-| GET | `/api/supplier/orders/{id}` | — |
-| POST | `/api/supplier/orders/{id}/status` | `{"status": "accepted" \| "rejected" \| "shipped", "tracking_number", "tracking_company", "tracking_url", "reason"}` |
-| PUT | `/api/supplier/inventory` | `{"items": [{"sku": "...", "stock": 12, "cost": 4.5, "shipping_cost": 2, "shipping_days": 6, "active": true}]}` (fields you omit stay unchanged; `sku` may be your SKU or theirs) |
+| GET | `/store/{store}/api/supplier/quotes` | — price requests you can still answer |
+| GET | `/store/{store}/api/supplier/quotes/{id}` | — |
+| POST | `/store/{store}/api/supplier/quotes/{id}` | `{"items": [{"sku": "...", "unit_price": 3.6}], "shipping_cost": 3.5, "delivery_days": 6, "note": "..."}` or `{"declined": true, "reason": "..."}` (leave out items you can't supply; `sku` may be your SKU or theirs) |
+| GET | `/store/{store}/api/supplier/orders` | — open purchase orders (`?status=all` for history) |
+| GET | `/store/{store}/api/supplier/orders/{id}` | — |
+| POST | `/store/{store}/api/supplier/orders/{id}/status` | `{"status": "accepted" \| "rejected" \| "shipped", "tracking_number", "tracking_company", "tracking_url", "reason"}` |
+| PUT | `/store/{store}/api/supplier/inventory` | `{"items": [{"sku": "...", "stock": 12, "cost": 4.5, "shipping_cost": 2, "shipping_days": 6, "active": true}]}` (fields you omit stay unchanged; `sku` may be your SKU or theirs) |
 
-Webhook suppliers receive `POST` requests with header `X-Event: quote_request.created`,
+Webhook suppliers receive `POST` requests at a public `https://` address, with header `X-Event: quote_request.created`,
 `purchase_order.created` or `purchase_order.cancelled`, and `X-Signature-SHA256`, the hex HMAC-SHA256 of the raw body keyed with
 their API key. Body: `{"event": "...", "data": {...}}`. A price request has `items` (with their own SKU
 and quantity), `deliver_to`, `currency`, `reply_by` and `quote_api_url`; a purchase order has `ship_to`,
@@ -354,8 +378,12 @@ and quantity), `deliver_to`, `currency`, `reply_by` and `quote_api_url`; a purch
   retries messages that could not be delivered, closes price requests past their deadline, retries
   Shopify fulfillments, expires unanswered purchase orders, and syncs stock.
 - Duplicate webhook deliveries from Shopify and WhatsApp are ignored; both are verified by HMAC signature.
-- The dashboard uses HTTP basic auth (`ADMIN_USER` / `ADMIN_PASSWORD`). Always serve it over HTTPS.
-- Run **one instance** of the server; the database is a local SQLite file.
+- Logins last 30 days. Passwords are stored as scrypt hashes, and too many wrong ones lock the address for a while.
+- `accounts.db` holds the accounts and connections; `stores/<key>.db` holds one store each.
+- Shopify's privacy requests (customer data, customer deletion, store deletion) are answered automatically.
+- `src/web/pages/privacy.js` describes what the software does with data. Have it checked by someone who knows
+  the law where you do business, and add terms of service.
+- Run **one instance** of the server; the databases are local SQLite files.
 
 ## Development
 
@@ -368,14 +396,17 @@ npm run dev       # restart on file changes
 
 ```
 src/
+  brand.js            the platform's name, in one place
+  accounts.js         accounts, logins, Shopify connections (shared database)
+  tenants.js          one store: its own database, settings and order service
   orders.js           order pipeline: ask for prices → choose → dispatch → accept/decline → ship → Shopify
   quotes.js           price requests, answers and the comparison
   routing.js          automatic supplier selection (SUPPLIER_SELECTION=auto)
-  shopify/            Admin GraphQL client, webhook verification and parsing
+  shopify/            connecting stores, Admin GraphQL client, webhook verification and parsing
   dispatch/           delivery of price requests and orders by each supplier's method
   whatsapp/           WhatsApp API client, message texts, delivery reports and replies, setup
   inventory.js        supplier stock → Shopify inventory
-  jobs.js             background retries and timeouts
-  web/                admin dashboard, supplier portal, supplier API
-  repo.js, db.js      SQLite storage and migrations
+  jobs.js             background retries and timeouts, for every store
+  web/                landing page, sign-up, dashboard, settings, supplier pages, supplier API
+  repo.js, db.js      SQLite storage and migrations of one store
 ```
